@@ -3,7 +3,7 @@
 //! Everything here is pure data and logic with no UI or file-system access, which keeps it
 //! easy to unit test.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -127,11 +127,19 @@ impl Task {
     }
 
     /// Whether the task is in "My Day" for the given date.
+    ///
+    /// # Arguments
+    ///
+    /// * `today` - Current local date; a task added to My Day on another day does not count
     pub fn is_in_my_day(&self, today: Date) -> bool {
         self.my_day == Some(today)
     }
 
     /// Whether the task is open and its due date is before `today`.
+    ///
+    /// # Arguments
+    ///
+    /// * `today` - Current local date
     pub fn is_overdue(&self, today: Date) -> bool {
         !self.is_done() && self.due.is_some_and(|due| due < today)
     }
@@ -146,6 +154,10 @@ impl Task {
     /// # Arguments
     ///
     /// * `needle_lower` - Search text that has already been lowercased by the caller
+    ///
+    /// # Returns
+    ///
+    /// `true` if any of the task's text fields contains the search text
     pub fn matches_query(&self, needle_lower: &str) -> bool {
         contains_ignore_case(&self.title, needle_lower)
             || contains_ignore_case(&self.notes, needle_lower)
@@ -204,21 +216,99 @@ impl SortOrder {
         }
     }
 
-    /// Compare two tasks. Ties fall back to newest-first so the order is total and stable.
-    fn compare(self, a: &Task, b: &Task) -> Ordering {
-        let primary = match self {
-            Self::Created => Ordering::Equal,
-            // `Option` orders `None` first, so compare "is none" first to push undated last.
-            Self::DueDate => (a.due.is_none(), a.due).cmp(&(b.due.is_none(), b.due)),
-            Self::Importance => b.important.cmp(&a.important),
-            Self::Alphabetical => a
-                .title
-                .chars()
-                .flat_map(char::to_lowercase)
-                .cmp(b.title.chars().flat_map(char::to_lowercase)),
-        };
-        primary.then_with(|| b.id.cmp(&a.id))
+    /// Sort task indices in place. Ties fall back to newest-first so the order is total.
+    ///
+    /// # Arguments
+    ///
+    /// * `tasks` - The tasks the indices refer to
+    /// * `indices` - Positions in `tasks`, already newest-first (the `Created` order)
+    fn sort_indices(self, tasks: &[Task], indices: &mut [usize]) {
+        // Tuples compare element by element (like Python), and `Reverse` flips one element's
+        // order, so `Reverse(id)` puts the newest (highest id) first on ties.
+        match self {
+            Self::Created => {}
+            // `Option` orders `None` first, so sort on "is none" first to push undated last.
+            Self::DueDate => indices.sort_unstable_by_key(|&index| {
+                let task = &tasks[index];
+                (task.due.is_none(), task.due, Reverse(task.id))
+            }),
+            Self::Importance => indices.sort_unstable_by_key(|&index| {
+                let task = &tasks[index];
+                (Reverse(task.important), Reverse(task.id))
+            }),
+            Self::Alphabetical => sort_by_title_ignore_case(tasks, indices),
+        }
     }
+}
+
+/// Sort key for one task's lowercased title, which lives at `start..end` in a shared buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TitleKey {
+    /// First 8 key bytes packed big-endian, so comparing these integers orders like comparing
+    /// the bytes. Most comparisons are settled by this one cheap integer compare.
+    prefix: u64,
+    start: usize,
+    end: usize,
+    /// Position of the task in the task slice.
+    index: usize,
+}
+
+/// Sort task indices A to Z by case-insensitive title, newest first on ties.
+///
+/// Each title is lowercased once (O(n)) rather than in every comparison (O(n log n)), like
+/// Python's `sorted(key=...)`. All lowercased titles share one buffer, so building the keys
+/// costs a single allocation instead of one `String` per task.
+///
+/// # Arguments
+///
+/// * `tasks` - The tasks the indices refer to
+/// * `indices` - Positions in `tasks` to reorder
+fn sort_by_title_ignore_case(tasks: &[Task], indices: &mut [usize]) {
+    let capacity = indices.iter().map(|&index| tasks[index].title.len()).sum();
+    let mut buffer = String::with_capacity(capacity);
+    let mut keys: Vec<TitleKey> = indices
+        .iter()
+        .map(|&index| {
+            let start = buffer.len();
+            let title = &tasks[index].title;
+            if title.is_ascii() {
+                buffer.push_str(title);
+                buffer[start..].make_ascii_lowercase();
+            } else {
+                buffer.extend(title.chars().flat_map(char::to_lowercase));
+            }
+            TitleKey {
+                prefix: key_prefix(&buffer.as_bytes()[start..]),
+                start,
+                end: buffer.len(),
+                index,
+            }
+        })
+        .collect();
+
+    // UTF-8 byte order equals code point order, so comparing bytes matches comparing text.
+    // Tasks are stored in id order, so a higher index is a newer task and sorts first on ties.
+    let bytes = buffer.as_bytes();
+    keys.sort_unstable_by(|a, b| {
+        a.prefix
+            .cmp(&b.prefix)
+            .then_with(|| bytes[a.start..a.end].cmp(&bytes[b.start..b.end]))
+            .then(b.index.cmp(&a.index))
+    });
+    for (slot, key) in indices.iter_mut().zip(keys) {
+        *slot = key.index;
+    }
+}
+
+/// Pack up to the first 8 bytes of `key` into a big-endian `u64`, zero-padded.
+///
+/// Zero is the smallest byte, so a shorter key packs to a value no larger than any key it is
+/// a prefix of, and the packed integers order exactly like the byte strings (up to ties).
+fn key_prefix(key: &[u8]) -> u64 {
+    let mut prefix = [0u8; 8];
+    let length = key.len().min(prefix.len());
+    prefix[..length].copy_from_slice(&key[..length]);
+    u64::from_be_bytes(prefix)
 }
 
 /// Persisted user preferences.
@@ -271,6 +361,11 @@ impl View {
     ];
 
     /// Whether `task` belongs in this view (ignoring completion state).
+    ///
+    /// # Arguments
+    ///
+    /// * `task` - Task to test
+    /// * `today` - Current local date (for My Day)
     pub fn matches(self, task: &Task, today: Date) -> bool {
         match self {
             Self::MyDay => task.is_in_my_day(today),
@@ -314,6 +409,15 @@ pub struct ViewCounts {
 
 impl ViewCounts {
     /// Badge count for a view.
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - View whose count is wanted
+    /// * `data` - The data these counts were built from (to find a list's position)
+    ///
+    /// # Returns
+    ///
+    /// The number of open tasks (completed tasks for [`View::Completed`]); 0 for an unknown list
     pub fn get(&self, view: View, data: &TodoData) -> usize {
         match view {
             View::MyDay => self.my_day,
@@ -395,18 +499,43 @@ impl TodoData {
         &mut self.settings
     }
 
-    /// Position of a list in [`Self::lists`].
+    /// Position of a list in [`Self::lists`], found by binary search in O(log n).
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - List to look up
+    ///
+    /// # Returns
+    ///
+    /// The index, or `None` if no list has this id
     pub fn list_index(&self, id: ListId) -> Option<usize> {
+        // `.ok()` turns the `Result<found, insert_position>` into an `Option<found>`.
         self.lists.binary_search_by_key(&id, TaskList::id).ok()
     }
 
     /// Display name of a list.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - List to look up
+    ///
+    /// # Returns
+    ///
+    /// The name, borrowed from the data (no copy), or `None` if the list does not exist
     pub fn list_name(&self, id: ListId) -> Option<&str> {
         self.list_index(id)
             .map(|index| self.lists[index].name.as_str())
     }
 
-    /// Position of a task in [`Self::tasks`].
+    /// Position of a task in [`Self::tasks`], found by binary search in O(log n).
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Task to look up
+    ///
+    /// # Returns
+    ///
+    /// The index, or `None` if no task has this id
     pub fn task_index(&self, id: TaskId) -> Option<usize> {
         self.tasks.binary_search_by_key(&id, Task::id).ok()
     }
@@ -431,6 +560,11 @@ impl TodoData {
 
     /// Rename a list.
     ///
+    /// # Arguments
+    ///
+    /// * `id` - List to rename
+    /// * `name` - New display name
+    ///
     /// # Errors
     ///
     /// Returns [`ModelError::ListNotFound`] if `id` does not exist.
@@ -441,6 +575,10 @@ impl TodoData {
     }
 
     /// Delete a list and every task in it.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - List to delete
     ///
     /// # Errors
     ///
@@ -516,6 +654,14 @@ impl TodoData {
 
     /// Delete a task.
     ///
+    /// # Arguments
+    ///
+    /// * `id` - Task to delete
+    ///
+    /// # Returns
+    ///
+    /// The removed task (ownership moves to the caller, who may simply drop it)
+    ///
     /// # Errors
     ///
     /// Returns [`ModelError::TaskNotFound`] if `id` does not exist.
@@ -525,6 +671,11 @@ impl TodoData {
     }
 
     /// Move a task to another list.
+    ///
+    /// # Arguments
+    ///
+    /// * `task` - Task to move
+    /// * `list` - Destination list
     ///
     /// # Errors
     ///
@@ -587,14 +738,16 @@ impl TodoData {
         } else {
             sort
         };
-        if sort != SortOrder::Created {
-            let by = |a: &usize, b: &usize| sort.compare(&self.tasks[*a], &self.tasks[*b]);
-            out.primary.sort_unstable_by(by);
-            out.completed.sort_unstable_by(by);
-        }
+        sort.sort_indices(&self.tasks, &mut out.primary);
+        sort.sort_indices(&self.tasks, &mut out.completed);
     }
 
     /// Count open tasks per view in a single pass, reusing `out`'s allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `today` - Current local date (for My Day)
+    /// * `out` - Destination, overwritten
     pub fn count_views(&self, today: Date, out: &mut ViewCounts) {
         let mut per_list = std::mem::take(&mut out.per_list);
         per_list.clear();
@@ -640,9 +793,16 @@ impl TodoData {
         if self.list_index(self.inbox).is_none() {
             self.inbox = self.add_list(INBOX_NAME);
         }
-        for index in 0..self.tasks.len() {
-            if self.list_index(self.tasks[index].list_id).is_none() {
-                self.tasks[index].list_id = self.inbox;
+        // Borrow the two fields separately: the borrow checker allows reading `lists` while
+        // mutating `tasks` because they are distinct fields (a method call on `self` would
+        // borrow the whole struct and be rejected).
+        let (lists, inbox) = (&self.lists, self.inbox);
+        for task in &mut self.tasks {
+            if lists
+                .binary_search_by_key(&task.list_id, TaskList::id)
+                .is_err()
+            {
+                task.list_id = inbox;
             }
         }
     }
@@ -663,6 +823,19 @@ impl TodoData {
 ///
 /// * `haystack` - Text to search in
 /// * `needle_lower` - Already-lowercased text to search for
+///
+/// # Returns
+///
+/// `true` if `haystack` contains `needle_lower` (an empty needle always matches)
+///
+/// # Examples
+///
+/// ```
+/// use tickforge::model::contains_ignore_case;
+///
+/// assert!(contains_ignore_case("Buy MILK", "milk"));
+/// assert!(!contains_ignore_case("Buy bread", "milk"));
+/// ```
 pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -964,6 +1137,76 @@ mod tests {
         data.normalize();
 
         assert_eq!(data.list_name(data.inbox()), Some(INBOX_NAME));
+    }
+
+    #[test]
+    fn alphabetical_sort_handles_long_prefixes_ties_and_unicode() {
+        let mut data = TodoData::default();
+        let inbox = data.inbox();
+        for title in [
+            "groceries: milk",
+            "Groceries: bread",
+            "groceries",
+            "Écrire",
+            "écrire",
+            "zebra",
+        ] {
+            data.add_task(inbox, title, Timestamp::UNIX_EPOCH)
+                .expect("inbox exists");
+        }
+        let mut out = ViewTasks::default();
+
+        data.collect_view(
+            View::All,
+            "",
+            date("2026-01-03"),
+            SortOrder::Alphabetical,
+            &mut out,
+        );
+
+        // Equal lowercased titles keep newest first ("écrire" was added after "Écrire").
+        assert_eq!(
+            titles(&data, &out.primary),
+            [
+                "groceries",
+                "Groceries: bread",
+                "groceries: milk",
+                "zebra",
+                "écrire",
+                "Écrire"
+            ]
+        );
+    }
+
+    #[test]
+    fn key_prefix_orders_like_bytes() {
+        let keys: [&[u8]; 5] = [b"", b"a", b"ab", b"abcdefgh", b"abcdefghz"];
+
+        let prefixes: Vec<u64> = keys.iter().map(|key| key_prefix(key)).collect();
+
+        assert!(prefixes.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(prefixes[3], prefixes[4], "only 8 bytes are packed");
+    }
+
+    #[test]
+    fn view_counts_for_unknown_list_is_zero() {
+        let (data, _) = sample();
+        let mut counts = ViewCounts::default();
+        data.count_views(date("2026-01-03"), &mut counts);
+
+        let count = counts.get(View::List(ListId(999)), &data);
+
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn sort_labels_are_unique() {
+        let mut labels: Vec<_> = SortOrder::ALL.iter().map(|sort| sort.label()).collect();
+
+        labels.sort_unstable();
+        labels.dedup();
+
+        assert_eq!(labels.len(), SortOrder::ALL.len());
     }
 
     #[test]

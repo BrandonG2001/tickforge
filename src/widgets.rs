@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use eframe::egui::{Button, Mesh, Pos2, Response, Sense, Shape, Stroke, Ui, Vec2, vec2};
+use eframe::egui::{
+    Button, Mesh, Pos2, Response, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, vec2,
+};
 use jiff::civil::Date;
 
 use crate::theme::STAR_COLOR;
@@ -24,6 +26,8 @@ const STAR_POINTS: usize = 10;
 pub fn star_toggle(ui: &mut Ui, on: bool) -> Response {
     let size = ui.spacing().interact_size.y;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    // Describe the custom-painted widget to the accessibility tree (screen readers, tests).
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), on, "Important"));
 
     if ui.is_rect_visible(rect) {
         let center = rect.center();
@@ -66,17 +70,26 @@ pub fn star_toggle(ui: &mut Ui, on: bool) -> Response {
 }
 
 /// A full-width selectable sidebar row with a right-aligned count badge (hidden when zero).
+///
+/// # Arguments
+///
+/// * `ui` - Where to draw
+/// * `selected` - Whether the row is highlighted as the current view
+/// * `label` - Row text
+/// * `count` - Badge number; 0 hides the badge
+///
+/// # Returns
+///
+/// The click response
 pub fn nav_row(ui: &mut Ui, selected: bool, label: &str, count: usize) -> Response {
-    let count_text = if count == 0 {
-        String::new()
+    let button = Button::selectable(selected, label).min_size(vec2(ui.available_width(), 0.0));
+    // Only format the badge when it is shown, so empty rows allocate nothing per frame.
+    let button = if count == 0 {
+        button
     } else {
-        count.to_string()
+        button.right_text(count.to_string())
     };
-    ui.add(
-        Button::selectable(selected, label)
-            .right_text(count_text)
-            .min_size(vec2(ui.available_width(), 0.0)),
-    )
+    ui.add(button)
 }
 
 /// Friendly due-date text: "Today", "Tomorrow", "Yesterday", or a short date.
@@ -88,6 +101,11 @@ pub fn nav_row(ui: &mut Ui, selected: bool, label: &str, count: usize) -> Respon
 ///
 /// * `due` - The date to describe
 /// * `today` - Current local date
+///
+/// # Returns
+///
+/// A relative label within one day of `today`, otherwise a short date that includes the year
+/// only when it differs from the current one
 ///
 /// # Examples
 ///
@@ -119,7 +137,49 @@ pub fn relative_date(due: Date, today: Date) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod tests {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
     use super::*;
+
+    #[test]
+    fn star_toggle_flips_state_on_click() {
+        // The harness runs the closure every frame with a mutable reference to `state`.
+        let mut harness = Harness::new_ui_state(
+            |ui, important: &mut bool| {
+                if star_toggle(ui, *important).clicked() {
+                    *important = !*important;
+                }
+            },
+            false,
+        );
+
+        // Finding it by role proves it is exposed to screen readers as a checkbox.
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Important")
+            .click();
+        harness.run();
+
+        assert!(*harness.state());
+    }
+
+    #[test]
+    fn nav_row_reports_clicks_and_shows_count() {
+        let mut harness = Harness::new_ui_state(
+            |ui, clicks: &mut u32| {
+                if nav_row(ui, false, "Groceries", 3).clicked() {
+                    *clicks += 1;
+                }
+            },
+            0,
+        );
+
+        harness.get_by_label_contains("Groceries").click();
+        harness.run();
+
+        assert_eq!(*harness.state(), 1);
+        assert!(harness.query_by_label_contains("3").is_some());
+    }
 
     fn date(text: &str) -> Date {
         text.parse().expect("valid test date")

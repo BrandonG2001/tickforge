@@ -69,6 +69,12 @@ pub struct Store {
 
 impl Store {
     /// Create a store backed by an explicit file path.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Location of the JSON data file. `impl Into<PathBuf>` accepts anything
+    ///   convertible to an owned path (`&str`, `String`, `&Path`, `PathBuf`), much like a
+    ///   Python function accepting `str | os.PathLike`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
@@ -99,6 +105,11 @@ impl Store {
 
     /// Load data from disk. A missing file is not an error: it yields fresh default data.
     ///
+    /// # Returns
+    ///
+    /// The loaded data, repaired (re-sorted, orphaned tasks moved to the inbox) so its
+    /// invariants hold even if the file was edited by hand
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Read`] if the file exists but cannot be read, or
@@ -127,11 +138,17 @@ impl Store {
 
     /// Atomically write data to disk, creating parent folders as needed.
     ///
+    /// # Arguments
+    ///
+    /// * `data` - Data to persist
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Serialize`] if encoding fails or [`StoreError::Write`] if any
     /// file-system step fails.
     pub fn save(&self, data: &TodoData) -> Result<(), StoreError> {
+        // `?` returns early with the error if the expression is an `Err` (like re-raising),
+        // and `map_err` first converts the library's error into our own `StoreError`.
         let json = serde_json::to_vec_pretty(data).map_err(StoreError::Serialize)?;
         let temp = self.path.with_extension("json.tmp");
         self.write_atomic(&temp, &json)

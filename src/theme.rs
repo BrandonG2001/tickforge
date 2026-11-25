@@ -21,6 +21,7 @@ pub enum ThemeChoice {
 }
 
 /// Fill colours for a custom dark-based theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Palette {
     panel: Color32,
     window: Color32,
@@ -77,6 +78,10 @@ impl ThemeChoice {
     }
 
     /// Apply this theme to the egui context.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - egui context whose style is replaced
     pub fn apply(self, ctx: &Context) {
         let visuals = self.visuals();
         // egui keeps separate styles for its light and dark modes; pin the mode so the OS
@@ -123,6 +128,9 @@ mod tests {
     #[test]
     fn every_theme_has_a_unique_label() {
         let mut labels: Vec<_> = ThemeChoice::ALL.iter().map(|theme| theme.label()).collect();
+
+        // `dedup` only removes adjacent duplicates, so sort first.
+        labels.sort_unstable();
         labels.dedup();
 
         assert_eq!(labels.len(), ThemeChoice::ALL.len());

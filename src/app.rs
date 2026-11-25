@@ -5,6 +5,8 @@
 //! sorted task list and the sidebar counts are cached and only rebuilt when the data, view,
 //! sort order, search text or date actually change.
 
+// Submodules live in `src/app/*.rs`. Each adds more `impl TodoApp` blocks, so one type's
+// methods can be split across files (Python would need mixins for this).
 mod details;
 mod sidebar;
 mod tasks;
@@ -41,7 +43,7 @@ enum Confirm {
 }
 
 /// Text typed into the various "add" boxes but not yet submitted.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Drafts {
     task: String,
     list: String,
@@ -58,7 +60,7 @@ struct ViewKey {
 }
 
 /// Cached result of [`TodoData::collect_view`].
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ViewCache {
     key: Option<ViewKey>,
     /// Search text the cache was built with (compared separately to avoid cloning per frame).
@@ -67,13 +69,14 @@ struct ViewCache {
 }
 
 /// Cached result of [`TodoData::count_views`].
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CountsCache {
     key: Option<(u64, Date)>,
     counts: ViewCounts,
 }
 
 /// The running application.
+#[derive(Debug)]
 pub struct TodoApp {
     data: TodoData,
     store: Store,
@@ -428,10 +431,173 @@ fn load_or_recover(store: &Store) -> (TodoData, bool, Option<String>) {
 mod tests {
     use std::fs;
 
+    use eframe::egui::{Event, MouseWheelUnit, Theme, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
     use super::*;
+
+    const ADD_TASK_HINT: &str = "+ Add a task (Ctrl+N)";
 
     fn store_in(dir: &tempfile::TempDir) -> Store {
         Store::new(dir.path().join("todo.json"))
+    }
+
+    /// Run the real app headlessly (no window or GPU), backed by a throwaway data file.
+    fn app_harness(dir: &tempfile::TempDir) -> Harness<'static, TodoApp> {
+        let store = store_in(dir);
+        Harness::builder()
+            .with_size(vec2(1100.0, 720.0))
+            .build_eframe(|creation| TodoApp::new(&creation.egui_ctx, store))
+    }
+
+    /// Type `title` into the "Add a task" box and press Enter.
+    fn add_task_via_ui(harness: &mut Harness<'_, TodoApp>, title: &str) {
+        harness
+            .get_by(|node| node.placeholder() == Some(ADD_TASK_HINT))
+            .focus();
+        harness.run();
+        harness
+            .get_by(|node| node.placeholder() == Some(ADD_TASK_HINT))
+            .type_text(title);
+        harness.key_press(Key::Enter);
+        harness.run();
+    }
+
+    #[test]
+    fn starts_dark_with_inbox_selected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let mut harness = app_harness(&dir);
+        harness.run();
+
+        assert_eq!(harness.ctx.theme(), Theme::Dark);
+        let app = harness.state();
+        assert_eq!(app.view, View::List(app.data.inbox()));
+    }
+
+    #[test]
+    fn typing_a_task_and_pressing_enter_adds_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+
+        add_task_via_ui(&mut harness, "Buy milk");
+
+        let data = &harness.state().data;
+        assert_eq!(data.tasks().len(), 1);
+        assert_eq!(data.tasks()[0].title, "Buy milk");
+        assert_eq!(data.tasks()[0].list_id(), data.inbox());
+    }
+
+    #[test]
+    fn ctrl_n_focuses_the_add_task_box() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+        harness.run();
+
+        assert!(
+            harness
+                .get_by(|node| node.placeholder() == Some(ADD_TASK_HINT))
+                .is_focused()
+        );
+    }
+
+    #[test]
+    fn task_added_in_important_view_is_starred() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+
+        harness.get_by_label("Important").click();
+        harness.run();
+        add_task_via_ui(&mut harness, "Call the bank");
+
+        let app = harness.state();
+        assert_eq!(app.view, View::Important);
+        assert!(app.data.tasks()[0].important);
+    }
+
+    #[test]
+    fn ctrl_scroll_zooms_and_is_remembered() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+
+        harness.event_modifiers(
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                modifiers: Modifiers::COMMAND,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+            Modifiers::COMMAND,
+        );
+        harness.run();
+
+        let zoom = harness.ctx.zoom_factor();
+        assert!(zoom > 1.0, "zoom should grow, got {zoom}");
+        assert_eq!(harness.state().data.settings().zoom, zoom);
+    }
+
+    #[test]
+    fn changing_theme_setting_restyles_the_ui() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+
+        harness.state_mut().data.settings_mut().theme = ThemeChoice::Light;
+        harness.run();
+
+        assert_eq!(harness.ctx.theme(), Theme::Light);
+    }
+
+    #[test]
+    fn deleting_a_task_asks_for_confirmation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_task_via_ui(&mut harness, "Old chore");
+
+        // Click the row's title text (not its checkbox, which shares the accessible name).
+        harness
+            .get_by(|node| {
+                // egui stores a plain label's text as its accessibility "value".
+                node.role() == egui::Role::Label && node.value().as_deref() == Some("Old chore")
+            })
+            .click();
+        harness.run();
+        assert!(
+            !harness.state().data.tasks()[0].is_done(),
+            "row click must not complete it"
+        );
+        harness
+            .get_by(|node| node.placeholder() == Some("+ Add step"))
+            .focus();
+        harness.run();
+        harness
+            .get_by(|node| node.placeholder() == Some("+ Add step"))
+            .type_text("First step");
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().data.tasks()[0].steps.len(), 1);
+        harness.get_by_label("Delete task").click();
+        harness.run();
+        assert_eq!(
+            harness.state().data.tasks().len(),
+            1,
+            "not deleted before confirming"
+        );
+        harness.get_by_label("Delete").click();
+        harness.run();
+
+        let app = harness.state();
+        assert!(app.data.tasks().is_empty());
+        assert_eq!(app.selected, None);
     }
 
     #[test]

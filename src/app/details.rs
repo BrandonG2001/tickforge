@@ -1,6 +1,6 @@
 //! Right-hand panel for editing the selected task.
 
-use eframe::egui::{Align, ComboBox, Key, Layout, ScrollArea, TextEdit, Ui};
+use eframe::egui::{Align, ComboBox, Key, Layout, Role, ScrollArea, TextEdit, Ui, WidgetInfo};
 use egui_extras::DatePickerButton;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
@@ -46,12 +46,16 @@ impl TodoApp {
         let mut changed = false;
         ui.horizontal(|ui| {
             let mut done = task.is_done();
-            if ui.checkbox(&mut done, "").changed() {
+            let checkbox = ui.checkbox(&mut done, "");
+            // A bare checkbox has no text, so give it an explicit name for screen readers.
+            checkbox.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, done, "Completed"));
+            if checkbox.changed() {
                 task.set_done(done, Timestamp::now());
                 changed = true;
             }
             let star_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
             let title = TextEdit::singleline(&mut task.title)
+                .hint_text("Task title")
                 .desired_width((ui.available_width() - star_width).max(0.0));
             changed |= ui.add(title).changed();
             if star_toggle(ui, task.important).clicked() {
@@ -69,9 +73,15 @@ impl TodoApp {
 
         for (position, step) in task.steps.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut step.done, "").changed();
+                let checkbox = ui.checkbox(&mut step.done, "");
+                let step_done = step.done;
+                checkbox.widget_info(|| {
+                    WidgetInfo::selected(Role::CheckBox, true, step_done, "Step completed")
+                });
+                changed |= checkbox.changed();
                 let remove_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
                 let title = TextEdit::singleline(&mut step.title)
+                    .hint_text("Step")
                     .desired_width((ui.available_width() - remove_width).max(0.0));
                 changed |= ui.add(title).changed();
                 if ui.small_button("x").on_hover_text("Delete step").clicked() {
@@ -165,14 +175,16 @@ impl TodoApp {
         let mut target = current;
 
         ui.horizontal(|ui| {
-            ui.label("List");
+            let label = ui.label("List");
             ComboBox::from_id_salt("move_to_list")
                 .selected_text(self.data.list_name(current).unwrap_or(""))
                 .show_ui(ui, |ui| {
                     for list in self.data.lists() {
                         ui.selectable_value(&mut target, list.id(), &list.name);
                     }
-                });
+                })
+                .response
+                .labelled_by(label.id);
         });
 
         if target == current {

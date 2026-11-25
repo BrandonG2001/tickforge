@@ -68,23 +68,28 @@ impl TodoApp {
         let settings = *self.data.settings();
         let (mut theme, mut sort) = (settings.theme, settings.sort);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Sort");
+            // `labelled_by` links each dropdown to its visible label for screen readers.
+            let label = ui.label("Sort");
             ComboBox::from_id_salt("sort")
                 .selected_text(sort.label())
                 .show_ui(ui, |ui| {
                     for choice in SortOrder::ALL {
                         ui.selectable_value(&mut sort, choice, choice.label());
                     }
-                });
+                })
+                .response
+                .labelled_by(label.id);
             ui.add_space(12.0);
-            ui.label("Theme");
+            let label = ui.label("Theme");
             ComboBox::from_id_salt("theme")
                 .selected_text(theme.label())
                 .show_ui(ui, |ui| {
                     for choice in ThemeChoice::ALL {
                         ui.selectable_value(&mut theme, choice, choice.label());
                     }
-                });
+                })
+                .response
+                .labelled_by(label.id);
         });
         if (theme, sort) != (settings.theme, settings.sort) {
             let settings = self.data.settings_mut();
@@ -178,7 +183,7 @@ impl TodoApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut done, "");
+                        let checkbox = ui.checkbox(&mut done, "");
                         let star_width = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
                         let text_width = (ui.available_width() - star_width).max(0.0);
                         ui.allocate_ui_with_layout(
@@ -191,7 +196,9 @@ impl TodoApp {
                                 if task.is_done() {
                                     title = title.strikethrough().weak();
                                 }
-                                ui.add(Label::new(title).selectable(false).truncate());
+                                let title = ui.add(Label::new(title).selectable(false).truncate());
+                                // Name the bare checkbox after the task for screen readers.
+                                checkbox.labelled_by(title.id);
                                 self.subtitle(ui, index, show_list, today);
                             },
                         );

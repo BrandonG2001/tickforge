@@ -67,9 +67,39 @@ You need Rust 1.95 or newer.
 
 ```sh
 cargo build --release          # binary in target/release/
-cargo test                     # unit tests
+cargo test                     # unit, GUI (egui_kittest) and doc tests
+cargo bench                    # performance benchmarks (Criterion)
 cargo clippy --all-targets -- -D warnings
 ```
+
+The GUI tests drive the real app headlessly through its accessibility tree, so they need no
+display and also catch controls that screen readers can't name.
+
+GitHub Actions runs formatting, Clippy, tests, docs, and a benchmark build on Windows x64,
+Linux x64, and Linux ARM64 for every push and pull request. Any warning fails the build.
+
+### Performance
+
+`cargo bench` times the queries the UI runs when the data, view, sort, or search changes. The
+benchmarks use 10,000 tasks, far more than most people have. Each query has a budget of 1 ms,
+a small part of one 60 Hz frame (16.7 ms). Results are cached between changes, so a normal
+frame doesn't run these queries at all.
+
+| Benchmark (10,000 tasks)        | Time    |
+| ------------------------------- | ------- |
+| View, newest first              | 9 µs    |
+| View, alphabetical              | 0.56 ms |
+| Planned view (by due date)      | 88 µs   |
+| One list, by importance         | 12 µs   |
+| Search across all tasks         | 0.35 ms |
+| Sidebar counts                  | 33 µs   |
+
+These were measured on the development machine (Windows x64).
+
+### App icon
+
+The icon is in `assets/`. The build script (`build.rs`) embeds `icon.ico` into the Windows
+`.exe`, and the app sets `icon.png` as the window and taskbar icon on every platform.
 
 ### Linux build dependencies
 
@@ -93,8 +123,12 @@ on the device itself.
 ## Project layout
 
 ```
+assets/          app icon (PNG for the window, ICO for the Windows exe)
+benches/
+  model.rs       Criterion benchmarks for view building, counts, and search
+build.rs         embeds the icon into the Windows executable
 src/
-  main.rs        window setup
+  main.rs        window setup and icon
   lib.rs         module list
   model.rs       tasks, lists, views, sorting, search (pure logic, heavily tested)
   store.rs       JSON load / atomic save / portable-mode detection

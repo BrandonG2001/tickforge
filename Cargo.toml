@@ -1,0 +1,25 @@
+[package]
+name = "tickforge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A local-first desktop to-do app (lists, My Day, important, planned, steps, notes)"
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+eframe = "0.37.0"
+egui_extras = { version = "0.37.0", features = ["datepicker"] }
+jiff = { version = "0.2.35", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# Smaller, faster release binaries: whole-program optimisation and no debug symbols.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,231 @@
+//! Loading and saving [`TodoData`] as JSON.
+//!
+//! Saves are atomic: data is written to a temporary file, flushed to disk, then renamed over the
+//! real file, so a crash or power loss mid-save can never leave a half-written data file.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use jiff::Timestamp;
+use thiserror::Error;
+
+use crate::model::TodoData;
+
+/// File name of the data file.
+const DATA_FILE: &str = "todo.json";
+
+/// If a file with this name sits next to the executable, data is stored beside it in a `data`
+/// folder instead of the per-user OS data directory (portable mode, e.g. on a USB stick).
+pub const PORTABLE_MARKER: &str = "portable";
+
+/// Errors from reading or writing the data file.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// No per-user data directory could be determined for this platform.
+    #[error("could not determine a data directory for this user")]
+    NoDataDir,
+    /// The running executable's location could not be determined.
+    #[error("could not locate the running executable: {0}")]
+    ExeLocation(#[source] io::Error),
+    /// Reading the file failed.
+    #[error("failed to read {path}: {source}")]
+    Read {
+        /// File that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// Writing the file failed.
+    #[error("failed to write {path}: {source}")]
+    Write {
+        /// File that could not be written.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The file exists but is not valid data.
+    #[error("{path} is not a valid data file: {source}")]
+    Parse {
+        /// File that failed to parse.
+        path: PathBuf,
+        /// Underlying JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The data could not be serialized.
+    #[error("failed to serialize data: {0}")]
+    Serialize(#[source] serde_json::Error),
+}
+
+/// Handle to the JSON data file on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    /// Create a store backed by an explicit file path.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Find the data file location: portable folder if the marker file exists next to the
+    /// executable, otherwise the OS per-user data directory
+    /// (`%APPDATA%\tickforge\data` on Windows, `~/.local/share/tickforge` on Linux).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ExeLocation`] if the executable path is unavailable, or
+    /// [`StoreError::NoDataDir`] if the OS provides no home/data directory.
+    pub fn locate() -> Result<Self, StoreError> {
+        let exe = std::env::current_exe().map_err(StoreError::ExeLocation)?;
+        if let Some(exe_dir) = exe.parent()
+            && exe_dir.join(PORTABLE_MARKER).is_file()
+        {
+            return Ok(Self::new(exe_dir.join("data").join(DATA_FILE)));
+        }
+        let dirs = ProjectDirs::from("", "", "tickforge").ok_or(StoreError::NoDataDir)?;
+        Ok(Self::new(dirs.data_dir().join(DATA_FILE)))
+    }
+
+    /// Path of the data file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Load data from disk. A missing file is not an error: it yields fresh default data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Read`] if the file exists but cannot be read, or
+    /// [`StoreError::Parse`] if its contents are invalid.
+    pub fn load(&self) -> Result<TodoData, StoreError> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(TodoData::default());
+            }
+            Err(source) => {
+                return Err(StoreError::Read {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
+        let mut data: TodoData =
+            serde_json::from_slice(&bytes).map_err(|source| StoreError::Parse {
+                path: self.path.clone(),
+                source,
+            })?;
+        data.normalize();
+        Ok(data)
+    }
+
+    /// Atomically write data to disk, creating parent folders as needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Serialize`] if encoding fails or [`StoreError::Write`] if any
+    /// file-system step fails.
+    pub fn save(&self, data: &TodoData) -> Result<(), StoreError> {
+        let json = serde_json::to_vec_pretty(data).map_err(StoreError::Serialize)?;
+        let temp = self.path.with_extension("json.tmp");
+        self.write_atomic(&temp, &json)
+            .map_err(|source| StoreError::Write {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
+    /// Move an unreadable data file aside so it is never overwritten, returning its new path.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - Used to build a unique backup file name
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Write`] if the rename fails.
+    pub fn quarantine(&self, now: Timestamp) -> Result<PathBuf, StoreError> {
+        let backup = self
+            .path
+            .with_extension(format!("corrupt-{}.json", now.as_second()));
+        fs::rename(&self.path, &backup).map_err(|source| StoreError::Write {
+            path: backup.clone(),
+            source,
+        })?;
+        Ok(backup)
+    }
+
+    fn write_atomic(&self, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // The block scope closes the file before the rename (required on Windows).
+        {
+            let mut file = fs::File::create(temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        // `rename` replaces an existing destination atomically on Windows and Unix.
+        fs::rename(temp, &self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = Store::new(dir.path().join("nested").join(DATA_FILE));
+        (dir, store)
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let (_dir, store) = temp_store();
+
+        let data = store.load().expect("missing file is fine");
+
+        assert_eq!(data, TodoData::default());
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let (_dir, store) = temp_store();
+        let mut data = TodoData::default();
+        let inbox = data.inbox();
+        let task = data
+            .add_task(inbox, "Ünïcode task", Timestamp::UNIX_EPOCH)
+            .expect("inbox exists");
+        task.due = Some("2026-03-01".parse().expect("valid date"));
+        data.add_list("Groceries");
+
+        store.save(&data).expect("save succeeds");
+        let loaded = store.load().expect("load succeeds");
+
+        assert_eq!(loaded, data);
+        assert!(!store.path().with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn corrupt_file_is_reported_and_quarantined() {
+        let (_dir, store) = temp_store();
+        fs::create_dir_all(store.path().parent().expect("has parent")).expect("mkdir");
+        fs::write(store.path(), b"{ not json").expect("write corrupt file");
+
+        let error = store.load().expect_err("corrupt file must fail");
+        let backup = store
+            .quarantine(Timestamp::UNIX_EPOCH)
+            .expect("quarantine succeeds");
+
+        assert!(matches!(error, StoreError::Parse { .. }));
+        assert!(!store.path().exists());
+        assert_eq!(fs::read(backup).expect("backup readable"), b"{ not json");
+    }
+}

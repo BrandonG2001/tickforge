@@ -1,0 +1,977 @@
+//! Core data model: task lists, tasks, steps, and the queries that build each view.
+//!
+//! Everything here is pure data and logic with no UI or file-system access, which keeps it
+//! easy to unit test.
+
+use std::cmp::Ordering;
+
+use jiff::Timestamp;
+use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::theme::ThemeChoice;
+
+/// Current on-disk format version, stored so future releases can migrate old files.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Name given to the built-in list that cannot be deleted.
+const INBOX_NAME: &str = "Tasks";
+
+/// Unique identifier of a [`Task`].
+///
+/// A "newtype" wrapper: a zero-cost struct around `u64` so the compiler refuses to mix up
+/// task ids and list ids (Python's `NewType`, but enforced at compile time).
+/// `#[serde(transparent)]` stores it in JSON as a plain number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TaskId(u64);
+
+/// Unique identifier of a [`TaskList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ListId(u64);
+
+/// Errors produced by operations on [`TodoData`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ModelError {
+    /// The referenced list does not exist.
+    #[error("list {0:?} does not exist")]
+    ListNotFound(ListId),
+    /// The referenced task does not exist.
+    #[error("task {0:?} does not exist")]
+    TaskNotFound(TaskId),
+    /// The built-in "Tasks" list cannot be removed.
+    #[error("the default list cannot be deleted")]
+    InboxNotDeletable,
+}
+
+/// A sub-item of a task (Microsoft To Do calls these "steps").
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Step {
+    /// Text of the step.
+    pub title: String,
+    /// Whether the step has been ticked off.
+    pub done: bool,
+}
+
+/// A single to-do item.
+///
+/// Identity fields and the completion state are private so their invariants (a stable id and a
+/// completion timestamp that is present exactly when the task is done) cannot be broken.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    id: TaskId,
+    list_id: ListId,
+    created_at: Timestamp,
+    completed_at: Option<Timestamp>,
+    /// Text shown in the task list.
+    pub title: String,
+    /// Free-form notes.
+    #[serde(default)]
+    pub notes: String,
+    /// Starred / flagged as important.
+    #[serde(default)]
+    pub important: bool,
+    /// The day this task was added to "My Day". It only counts as in My Day on that date,
+    /// which gives the daily reset behaviour without any background job.
+    #[serde(default)]
+    pub my_day: Option<Date>,
+    /// Optional due date.
+    #[serde(default)]
+    pub due: Option<Date>,
+    /// Checklist of steps.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+impl Task {
+    /// The task's unique id.
+    pub fn id(&self) -> TaskId {
+        self.id
+    }
+
+    /// The list this task belongs to.
+    pub fn list_id(&self) -> ListId {
+        self.list_id
+    }
+
+    /// When the task was created.
+    pub fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+
+    /// When the task was completed, or `None` while it is still open.
+    pub fn completed_at(&self) -> Option<Timestamp> {
+        self.completed_at
+    }
+
+    /// Whether the task is completed.
+    pub fn is_done(&self) -> bool {
+        self.completed_at.is_some()
+    }
+
+    /// Mark the task done or not done.
+    ///
+    /// # Arguments
+    ///
+    /// * `done` - The new completion state
+    /// * `now` - Timestamp recorded as the completion time when `done` is `true`
+    pub fn set_done(&mut self, done: bool, now: Timestamp) {
+        // Keep the original completion time if it is already done.
+        self.completed_at = match (done, self.completed_at) {
+            (true, Some(existing)) => Some(existing),
+            (true, None) => Some(now),
+            (false, _) => None,
+        };
+    }
+
+    /// Whether the task is in "My Day" for the given date.
+    pub fn is_in_my_day(&self, today: Date) -> bool {
+        self.my_day == Some(today)
+    }
+
+    /// Whether the task is open and its due date is before `today`.
+    pub fn is_overdue(&self, today: Date) -> bool {
+        !self.is_done() && self.due.is_some_and(|due| due < today)
+    }
+
+    /// Number of completed steps.
+    pub fn steps_done(&self) -> usize {
+        self.steps.iter().filter(|step| step.done).count()
+    }
+
+    /// Whether the title, notes, or any step contains `needle_lower`, ignoring case.
+    ///
+    /// # Arguments
+    ///
+    /// * `needle_lower` - Search text that has already been lowercased by the caller
+    pub fn matches_query(&self, needle_lower: &str) -> bool {
+        contains_ignore_case(&self.title, needle_lower)
+            || contains_ignore_case(&self.notes, needle_lower)
+            || self
+                .steps
+                .iter()
+                .any(|step| contains_ignore_case(&step.title, needle_lower))
+    }
+}
+
+/// A named, user-created list of tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskList {
+    id: ListId,
+    /// Display name of the list.
+    pub name: String,
+}
+
+impl TaskList {
+    /// The list's unique id.
+    pub fn id(&self) -> ListId {
+        self.id
+    }
+}
+
+/// How tasks are ordered inside a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SortOrder {
+    /// Newest first.
+    #[default]
+    Created,
+    /// Earliest due date first; tasks without a due date last.
+    DueDate,
+    /// Important tasks first.
+    Importance,
+    /// Case-insensitive A to Z by title.
+    Alphabetical,
+}
+
+impl SortOrder {
+    /// All variants, in the order shown in the UI.
+    pub const ALL: [Self; 4] = [
+        Self::Created,
+        Self::DueDate,
+        Self::Importance,
+        Self::Alphabetical,
+    ];
+
+    /// Human readable label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Created => "Creation date",
+            Self::DueDate => "Due date",
+            Self::Importance => "Importance",
+            Self::Alphabetical => "Alphabetical",
+        }
+    }
+
+    /// Compare two tasks. Ties fall back to newest-first so the order is total and stable.
+    fn compare(self, a: &Task, b: &Task) -> Ordering {
+        let primary = match self {
+            Self::Created => Ordering::Equal,
+            // `Option` orders `None` first, so compare "is none" first to push undated last.
+            Self::DueDate => (a.due.is_none(), a.due).cmp(&(b.due.is_none(), b.due)),
+            Self::Importance => b.important.cmp(&a.important),
+            Self::Alphabetical => a
+                .title
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.title.chars().flat_map(char::to_lowercase)),
+        };
+        primary.then_with(|| b.id.cmp(&a.id))
+    }
+}
+
+/// Persisted user preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Colour theme.
+    pub theme: ThemeChoice,
+    /// UI zoom factor (1.0 = 100%).
+    pub zoom: f32,
+    /// Task ordering.
+    pub sort: SortOrder,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            zoom: 1.0,
+            sort: SortOrder::default(),
+        }
+    }
+}
+
+/// A view shown in the main pane: either a smart list or a user list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// Tasks added to My Day today.
+    MyDay,
+    /// Tasks flagged important.
+    Important,
+    /// Tasks with a due date.
+    Planned,
+    /// Every task.
+    All,
+    /// Completed tasks only.
+    Completed,
+    /// One user list.
+    List(ListId),
+}
+
+impl View {
+    /// The smart (built-in, cross-list) views, in sidebar order.
+    pub const SMART: [Self; 5] = [
+        Self::MyDay,
+        Self::Important,
+        Self::Planned,
+        Self::All,
+        Self::Completed,
+    ];
+
+    /// Whether `task` belongs in this view (ignoring completion state).
+    pub fn matches(self, task: &Task, today: Date) -> bool {
+        match self {
+            Self::MyDay => task.is_in_my_day(today),
+            Self::Important => task.important,
+            Self::Planned => task.due.is_some(),
+            Self::All => true,
+            Self::Completed => task.is_done(),
+            Self::List(id) => task.list_id == id,
+        }
+    }
+}
+
+/// Task indices for one view, split into the main section and the collapsible
+/// "Completed" section.
+///
+/// Indices refer to [`TodoData::tasks`] and stay valid until a task is removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewTasks {
+    /// Tasks shown in the main section.
+    pub primary: Vec<usize>,
+    /// Completed tasks shown in the collapsible section.
+    pub completed: Vec<usize>,
+}
+
+/// Number of open tasks per view, shown as badges in the sidebar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewCounts {
+    /// Open tasks in My Day.
+    pub my_day: usize,
+    /// Open important tasks.
+    pub important: usize,
+    /// Open tasks with a due date.
+    pub planned: usize,
+    /// All open tasks.
+    pub all: usize,
+    /// Completed tasks.
+    pub completed: usize,
+    /// Open tasks per list, aligned with [`TodoData::lists`].
+    pub per_list: Vec<usize>,
+}
+
+impl ViewCounts {
+    /// Badge count for a view.
+    pub fn get(&self, view: View, data: &TodoData) -> usize {
+        match view {
+            View::MyDay => self.my_day,
+            View::Important => self.important,
+            View::Planned => self.planned,
+            View::All => self.all,
+            View::Completed => self.completed,
+            View::List(id) => data
+                .list_index(id)
+                .and_then(|index| self.per_list.get(index).copied())
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// All persisted application data.
+///
+/// Tasks and lists are kept sorted by id. Ids are only ever handed out in increasing order and
+/// new items are appended, so lookups can use binary search (O(log n)) with no extra index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TodoData {
+    format_version: u32,
+    next_id: u64,
+    inbox: ListId,
+    lists: Vec<TaskList>,
+    tasks: Vec<Task>,
+    #[serde(default)]
+    settings: Settings,
+}
+
+impl Default for TodoData {
+    fn default() -> Self {
+        let inbox = ListId(1);
+        Self {
+            format_version: FORMAT_VERSION,
+            next_id: 2,
+            inbox,
+            lists: vec![TaskList {
+                id: inbox,
+                name: INBOX_NAME.to_owned(),
+            }],
+            tasks: Vec::new(),
+            settings: Settings::default(),
+        }
+    }
+}
+
+impl TodoData {
+    /// Id of the built-in default list.
+    pub fn inbox(&self) -> ListId {
+        self.inbox
+    }
+
+    /// All lists, ordered by creation.
+    pub fn lists(&self) -> &[TaskList] {
+        &self.lists
+    }
+
+    /// All tasks, ordered by creation.
+    pub fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+
+    /// Mutable access to all tasks.
+    ///
+    /// Returns a slice rather than the `Vec` so callers can edit tasks but not add, remove or
+    /// reorder them, which keeps the sorted-by-id invariant intact.
+    pub fn tasks_mut(&mut self) -> &mut [Task] {
+        &mut self.tasks
+    }
+
+    /// User preferences.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Mutable user preferences.
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    /// Position of a list in [`Self::lists`].
+    pub fn list_index(&self, id: ListId) -> Option<usize> {
+        self.lists.binary_search_by_key(&id, TaskList::id).ok()
+    }
+
+    /// Display name of a list.
+    pub fn list_name(&self, id: ListId) -> Option<&str> {
+        self.list_index(id)
+            .map(|index| self.lists[index].name.as_str())
+    }
+
+    /// Position of a task in [`Self::tasks`].
+    pub fn task_index(&self, id: TaskId) -> Option<usize> {
+        self.tasks.binary_search_by_key(&id, Task::id).ok()
+    }
+
+    /// Create a new list.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Display name of the list
+    ///
+    /// # Returns
+    ///
+    /// The id of the new list
+    pub fn add_list(&mut self, name: &str) -> ListId {
+        let id = ListId(self.allocate_id());
+        self.lists.push(TaskList {
+            id,
+            name: name.to_owned(),
+        });
+        id
+    }
+
+    /// Rename a list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ListNotFound`] if `id` does not exist.
+    pub fn rename_list(&mut self, id: ListId, name: &str) -> Result<(), ModelError> {
+        let index = self.list_index(id).ok_or(ModelError::ListNotFound(id))?;
+        name.clone_into(&mut self.lists[index].name);
+        Ok(())
+    }
+
+    /// Delete a list and every task in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InboxNotDeletable`] for the default list and
+    /// [`ModelError::ListNotFound`] if `id` does not exist.
+    pub fn remove_list(&mut self, id: ListId) -> Result<(), ModelError> {
+        if id == self.inbox {
+            return Err(ModelError::InboxNotDeletable);
+        }
+        let index = self.list_index(id).ok_or(ModelError::ListNotFound(id))?;
+        self.lists.remove(index);
+        self.tasks.retain(|task| task.list_id != id);
+        Ok(())
+    }
+
+    /// Create a new open task.
+    ///
+    /// # Arguments
+    ///
+    /// * `list_id` - List that will own the task
+    /// * `title` - Task text
+    /// * `now` - Creation timestamp
+    ///
+    /// # Returns
+    ///
+    /// A mutable reference to the new task so callers can set extra fields (e.g. My Day)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ListNotFound`] if `list_id` does not exist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jiff::Timestamp;
+    /// use tickforge::model::TodoData;
+    ///
+    /// let mut data = TodoData::default();
+    /// let inbox = data.inbox();
+    /// let task = data.add_task(inbox, "Buy milk", Timestamp::UNIX_EPOCH)?;
+    /// task.important = true;
+    /// assert_eq!(data.tasks().len(), 1);
+    /// # Ok::<(), tickforge::model::ModelError>(())
+    /// ```
+    pub fn add_task(
+        &mut self,
+        list_id: ListId,
+        title: &str,
+        now: Timestamp,
+    ) -> Result<&mut Task, ModelError> {
+        if self.list_index(list_id).is_none() {
+            return Err(ModelError::ListNotFound(list_id));
+        }
+        let id = TaskId(self.allocate_id());
+        self.tasks.push(Task {
+            id,
+            list_id,
+            created_at: now,
+            completed_at: None,
+            title: title.to_owned(),
+            notes: String::new(),
+            important: false,
+            my_day: None,
+            due: None,
+            steps: Vec::new(),
+        });
+        // `push` cannot leave the vector empty, so `last_mut` always succeeds.
+        Ok(self
+            .tasks
+            .last_mut()
+            .expect("vector is non-empty right after push"))
+    }
+
+    /// Delete a task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::TaskNotFound`] if `id` does not exist.
+    pub fn remove_task(&mut self, id: TaskId) -> Result<Task, ModelError> {
+        let index = self.task_index(id).ok_or(ModelError::TaskNotFound(id))?;
+        Ok(self.tasks.remove(index))
+    }
+
+    /// Move a task to another list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::TaskNotFound`] or [`ModelError::ListNotFound`] if either id does
+    /// not exist.
+    pub fn move_task(&mut self, task: TaskId, list: ListId) -> Result<(), ModelError> {
+        if self.list_index(list).is_none() {
+            return Err(ModelError::ListNotFound(list));
+        }
+        let index = self
+            .task_index(task)
+            .ok_or(ModelError::TaskNotFound(task))?;
+        self.tasks[index].list_id = list;
+        Ok(())
+    }
+
+    /// Collect the tasks to display for a view, reusing `out`'s allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - Which view to build
+    /// * `query_lower` - Lowercased search text; when non-empty, searches every task instead
+    /// * `today` - Current local date (for My Day)
+    /// * `sort` - Ordering to apply (Planned always sorts by due date)
+    /// * `out` - Destination, cleared first
+    pub fn collect_view(
+        &self,
+        view: View,
+        query_lower: &str,
+        today: Date,
+        sort: SortOrder,
+        out: &mut ViewTasks,
+    ) {
+        out.primary.clear();
+        out.completed.clear();
+        let searching = !query_lower.is_empty();
+        // Important and Planned hide finished work; Completed shows only finished work.
+        let keep_completed = searching || !matches!(view, View::Important | View::Planned);
+
+        // Iterating in reverse yields newest-first, which is already the `Created` order.
+        for (index, task) in self.tasks.iter().enumerate().rev() {
+            let included = if searching {
+                task.matches_query(query_lower)
+            } else {
+                view.matches(task, today)
+            };
+            if !included {
+                continue;
+            }
+            match (task.is_done(), view) {
+                (true, View::Completed) if !searching => out.primary.push(index),
+                (true, _) if keep_completed => out.completed.push(index),
+                (true, _) => {}
+                (false, _) => out.primary.push(index),
+            }
+        }
+
+        let sort = if view == View::Planned && !searching {
+            SortOrder::DueDate
+        } else {
+            sort
+        };
+        if sort != SortOrder::Created {
+            let by = |a: &usize, b: &usize| sort.compare(&self.tasks[*a], &self.tasks[*b]);
+            out.primary.sort_unstable_by(by);
+            out.completed.sort_unstable_by(by);
+        }
+    }
+
+    /// Count open tasks per view in a single pass, reusing `out`'s allocations.
+    pub fn count_views(&self, today: Date, out: &mut ViewCounts) {
+        let mut per_list = std::mem::take(&mut out.per_list);
+        per_list.clear();
+        per_list.resize(self.lists.len(), 0);
+        *out = ViewCounts {
+            per_list,
+            ..ViewCounts::default()
+        };
+
+        for task in &self.tasks {
+            if task.is_done() {
+                out.completed += 1;
+                continue;
+            }
+            out.all += 1;
+            out.my_day += usize::from(task.is_in_my_day(today));
+            out.important += usize::from(task.important);
+            out.planned += usize::from(task.due.is_some());
+            if let Some(index) = self.list_index(task.list_id) {
+                out.per_list[index] += 1;
+            }
+        }
+    }
+
+    /// Repair data loaded from disk: restore sorting, make sure the inbox exists, move orphaned
+    /// tasks into it, and ensure future ids cannot collide with existing ones.
+    pub(crate) fn normalize(&mut self) {
+        self.format_version = FORMAT_VERSION;
+        self.lists.sort_unstable_by_key(TaskList::id);
+        self.lists.dedup_by_key(|list| list.id);
+        self.tasks.sort_unstable_by_key(Task::id);
+        self.tasks.dedup_by_key(|task| task.id);
+
+        let max_id = self
+            .lists
+            .iter()
+            .map(|list| list.id.0)
+            .chain(self.tasks.iter().map(|task| task.id.0))
+            .max()
+            .unwrap_or(0);
+        self.next_id = self.next_id.max(max_id + 1);
+
+        if self.list_index(self.inbox).is_none() {
+            self.inbox = self.add_list(INBOX_NAME);
+        }
+        for index in 0..self.tasks.len() {
+            if self.list_index(self.tasks[index].list_id).is_none() {
+                self.tasks[index].list_id = self.inbox;
+            }
+        }
+    }
+
+    fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
+/// Case-insensitive substring test.
+///
+/// Uses an allocation-free byte comparison when both strings are ASCII (the common case) and
+/// falls back to full Unicode lowercasing otherwise.
+///
+/// # Arguments
+///
+/// * `haystack` - Text to search in
+/// * `needle_lower` - Already-lowercased text to search for
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(text: &str) -> Date {
+        text.parse().expect("valid test date")
+    }
+
+    fn sample() -> (TodoData, ListId) {
+        let mut data = TodoData::default();
+        let work = data.add_list("Work");
+        let now = Timestamp::UNIX_EPOCH;
+        let inbox = data.inbox();
+        data.add_task(inbox, "banana", now).expect("inbox exists");
+        let task = data.add_task(work, "Apple", now).expect("list exists");
+        task.important = true;
+        task.due = Some(date("2026-01-05"));
+        let task = data.add_task(work, "cherry", now).expect("list exists");
+        task.due = Some(date("2026-01-01"));
+        task.my_day = Some(date("2026-01-03"));
+        let task = data
+            .add_task(inbox, "done thing", now)
+            .expect("inbox exists");
+        task.set_done(true, now);
+        (data, work)
+    }
+
+    fn titles(data: &TodoData, indices: &[usize]) -> Vec<String> {
+        indices
+            .iter()
+            .map(|&index| data.tasks()[index].title.clone())
+            .collect()
+    }
+
+    #[test]
+    fn default_data_has_inbox() {
+        let data = TodoData::default();
+
+        assert_eq!(data.lists().len(), 1);
+        assert_eq!(data.list_name(data.inbox()), Some(INBOX_NAME));
+    }
+
+    #[test]
+    fn ids_are_unique_and_sorted() {
+        let (data, _) = sample();
+
+        let ids: Vec<_> = data.tasks().iter().map(Task::id).collect();
+
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            data.lists()
+                .iter()
+                .all(|list| ids.iter().all(|t| t.0 != list.id().0))
+        );
+    }
+
+    #[test]
+    fn add_task_to_missing_list_fails() {
+        let mut data = TodoData::default();
+
+        let result = data.add_task(ListId(999), "x", Timestamp::UNIX_EPOCH);
+
+        assert_eq!(result.err(), Some(ModelError::ListNotFound(ListId(999))));
+    }
+
+    #[test]
+    fn set_done_keeps_first_completion_time() {
+        let (mut data, _) = sample();
+        let later = Timestamp::from_second(100).expect("valid timestamp");
+        let task = &mut data.tasks_mut()[3];
+
+        task.set_done(true, later);
+
+        assert_eq!(task.completed_at(), Some(Timestamp::UNIX_EPOCH));
+        task.set_done(false, later);
+        assert!(!task.is_done());
+    }
+
+    #[test]
+    fn overdue_requires_open_task_with_past_due_date() {
+        let (mut data, _) = sample();
+        let today = date("2026-01-03");
+
+        assert!(data.tasks()[2].is_overdue(today));
+        assert!(!data.tasks()[1].is_overdue(today));
+        data.tasks_mut()[2].set_done(true, Timestamp::UNIX_EPOCH);
+        assert!(!data.tasks()[2].is_overdue(today));
+    }
+
+    #[test]
+    fn remove_list_deletes_its_tasks() {
+        let (mut data, work) = sample();
+
+        data.remove_list(work).expect("list exists");
+
+        assert_eq!(data.tasks().len(), 2);
+        assert_eq!(data.list_index(work), None);
+    }
+
+    #[test]
+    fn inbox_cannot_be_removed() {
+        let mut data = TodoData::default();
+
+        let result = data.remove_list(data.inbox());
+
+        assert_eq!(result, Err(ModelError::InboxNotDeletable));
+    }
+
+    #[test]
+    fn rename_and_move() {
+        let (mut data, work) = sample();
+        let task = data.tasks()[0].id();
+
+        data.rename_list(work, "Job").expect("list exists");
+        data.move_task(task, work).expect("both exist");
+
+        assert_eq!(data.list_name(work), Some("Job"));
+        assert_eq!(data.tasks()[0].list_id(), work);
+        assert_eq!(
+            data.move_task(task, ListId(999)),
+            Err(ModelError::ListNotFound(ListId(999)))
+        );
+    }
+
+    #[test]
+    fn remove_task_by_id() {
+        let (mut data, _) = sample();
+        let id = data.tasks()[1].id();
+
+        let removed = data.remove_task(id).expect("task exists");
+
+        assert_eq!(removed.title, "Apple");
+        assert_eq!(data.task_index(id), None);
+        assert_eq!(data.remove_task(id), Err(ModelError::TaskNotFound(id)));
+    }
+
+    #[test]
+    fn list_view_splits_open_and_completed_newest_first() {
+        let (data, _) = sample();
+        let mut out = ViewTasks::default();
+
+        data.collect_view(
+            View::List(data.inbox()),
+            "",
+            date("2026-01-03"),
+            SortOrder::Created,
+            &mut out,
+        );
+
+        assert_eq!(titles(&data, &out.primary), ["banana"]);
+        assert_eq!(titles(&data, &out.completed), ["done thing"]);
+    }
+
+    #[test]
+    fn planned_view_sorts_by_due_date_and_hides_completed() {
+        let (data, _) = sample();
+        let mut out = ViewTasks::default();
+
+        data.collect_view(
+            View::Planned,
+            "",
+            date("2026-01-03"),
+            SortOrder::Alphabetical,
+            &mut out,
+        );
+
+        assert_eq!(titles(&data, &out.primary), ["cherry", "Apple"]);
+        assert!(out.completed.is_empty());
+    }
+
+    #[test]
+    fn my_day_only_matches_today() {
+        let (data, _) = sample();
+        let mut out = ViewTasks::default();
+
+        data.collect_view(
+            View::MyDay,
+            "",
+            date("2026-01-03"),
+            SortOrder::Created,
+            &mut out,
+        );
+        assert_eq!(titles(&data, &out.primary), ["cherry"]);
+
+        data.collect_view(
+            View::MyDay,
+            "",
+            date("2026-01-04"),
+            SortOrder::Created,
+            &mut out,
+        );
+        assert!(out.primary.is_empty());
+    }
+
+    #[test]
+    fn completed_view_lists_done_tasks_in_primary() {
+        let (data, _) = sample();
+        let mut out = ViewTasks::default();
+
+        data.collect_view(
+            View::Completed,
+            "",
+            date("2026-01-03"),
+            SortOrder::Created,
+            &mut out,
+        );
+
+        assert_eq!(titles(&data, &out.primary), ["done thing"]);
+        assert!(out.completed.is_empty());
+    }
+
+    #[test]
+    fn search_spans_all_lists_and_steps() {
+        let (mut data, _) = sample();
+        data.tasks_mut()[0].steps.push(Step {
+            title: "peel the CHERRY".to_owned(),
+            done: false,
+        });
+        let mut out = ViewTasks::default();
+
+        data.collect_view(
+            View::Important,
+            "cherry",
+            date("2026-01-03"),
+            SortOrder::Created,
+            &mut out,
+        );
+
+        assert_eq!(titles(&data, &out.primary), ["cherry", "banana"]);
+    }
+
+    #[test]
+    fn sort_orders() {
+        let (data, _) = sample();
+        let mut out = ViewTasks::default();
+        let today = date("2026-01-03");
+
+        data.collect_view(View::All, "", today, SortOrder::Alphabetical, &mut out);
+        assert_eq!(titles(&data, &out.primary), ["Apple", "banana", "cherry"]);
+
+        data.collect_view(View::All, "", today, SortOrder::Importance, &mut out);
+        assert_eq!(titles(&data, &out.primary), ["Apple", "cherry", "banana"]);
+
+        data.collect_view(View::All, "", today, SortOrder::DueDate, &mut out);
+        assert_eq!(titles(&data, &out.primary), ["cherry", "Apple", "banana"]);
+    }
+
+    #[test]
+    fn counts_open_tasks_per_view() {
+        let (data, work) = sample();
+        let mut counts = ViewCounts::default();
+
+        data.count_views(date("2026-01-03"), &mut counts);
+
+        assert_eq!(counts.all, 3);
+        assert_eq!(counts.completed, 1);
+        assert_eq!(counts.my_day, 1);
+        assert_eq!(counts.important, 1);
+        assert_eq!(counts.planned, 2);
+        assert_eq!(counts.get(View::List(data.inbox()), &data), 1);
+        assert_eq!(counts.get(View::List(work), &data), 2);
+    }
+
+    #[test]
+    fn normalize_repairs_orphans_and_ids() {
+        let (mut data, work) = sample();
+        data.lists.retain(|list| list.id != work);
+        data.next_id = 0;
+
+        data.normalize();
+
+        assert!(
+            data.tasks()
+                .iter()
+                .all(|task| task.list_id() == data.inbox())
+        );
+        let new_list = data.add_list("New");
+        assert!(data.tasks().iter().all(|task| task.id().0 != new_list.0));
+    }
+
+    #[test]
+    fn normalize_recreates_missing_inbox() {
+        let mut data = TodoData::default();
+        data.lists.clear();
+
+        data.normalize();
+
+        assert_eq!(data.list_name(data.inbox()), Some(INBOX_NAME));
+    }
+
+    #[test]
+    fn contains_ignore_case_handles_ascii_and_unicode() {
+        assert!(contains_ignore_case("Buy MILK", "milk"));
+        assert!(!contains_ignore_case("Buy bread", "milk"));
+        assert!(contains_ignore_case("anything", ""));
+        assert!(contains_ignore_case("Straße ÜBER", "über"));
+        assert!(!contains_ignore_case("ab", "abc"));
+    }
+}

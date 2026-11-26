@@ -466,6 +466,11 @@ impl Default for TodoData {
 }
 
 impl TodoData {
+    /// On-disk format version this data was loaded with (or [`FORMAT_VERSION`] for new data).
+    pub fn format_version(&self) -> u32 {
+        self.format_version
+    }
+
     /// Id of the built-in default list.
     pub fn inbox(&self) -> ListId {
         self.inbox

@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use jiff::Timestamp;
+use serde::Deserialize;
 use thiserror::Error;
 
-use crate::model::TodoData;
+use crate::model::{FORMAT_VERSION, TodoData};
 
 /// File name of the data file.
 const DATA_FILE: &str = "todo.json";
@@ -59,6 +60,24 @@ pub enum StoreError {
     /// The data could not be serialized.
     #[error("failed to serialize data: {0}")]
     Serialize(#[source] serde_json::Error),
+    /// The file was written by a newer release using a format this release doesn't know.
+    #[error(
+        "{path} uses data format {found}, but this version of Tickforge only reads up to \
+         format {FORMAT_VERSION}; please update Tickforge"
+    )]
+    UnsupportedVersion {
+        /// File with the newer format.
+        path: PathBuf,
+        /// Format version found in the file.
+        found: u32,
+    },
+}
+
+/// Only the version field of a data file. Serde skips every other field, so this parses even
+/// when the rest of the file uses a layout this release doesn't understand.
+#[derive(Deserialize)]
+struct FormatHeader {
+    format_version: u32,
 }
 
 /// Handle to the JSON data file on disk.
@@ -112,7 +131,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Read`] if the file exists but cannot be read, or
+    /// Returns [`StoreError::Read`] if the file exists but cannot be read,
+    /// [`StoreError::UnsupportedVersion`] if a newer release wrote it, or
     /// [`StoreError::Parse`] if its contents are invalid.
     pub fn load(&self) -> Result<TodoData, StoreError> {
         let bytes = match fs::read(&self.path) {
@@ -127,11 +147,26 @@ impl Store {
                 });
             }
         };
-        let mut data: TodoData =
-            serde_json::from_slice(&bytes).map_err(|source| StoreError::Parse {
+        let parsed = serde_json::from_slice::<TodoData>(&bytes);
+        // A file from a newer release must never be repaired or re-saved here, whether or not
+        // it happens to fit today's layout: saving would silently drop the fields we don't know.
+        // Only a failed full parse pays for the second, one-field pass.
+        let file_version = match &parsed {
+            Ok(data) => Some(data.format_version()),
+            Err(_) => serde_json::from_slice::<FormatHeader>(&bytes)
+                .ok()
+                .map(|header| header.format_version),
+        };
+        if let Some(found) = file_version.filter(|&version| version > FORMAT_VERSION) {
+            return Err(StoreError::UnsupportedVersion {
                 path: self.path.clone(),
-                source,
-            })?;
+                found,
+            });
+        }
+        let mut data = parsed.map_err(|source| StoreError::Parse {
+            path: self.path.clone(),
+            source,
+        })?;
         data.normalize();
         Ok(data)
     }
@@ -244,5 +279,51 @@ mod tests {
         assert!(matches!(error, StoreError::Parse { .. }));
         assert!(!store.path().exists());
         assert_eq!(fs::read(backup).expect("backup readable"), b"{ not json");
+    }
+
+    /// Write `json` as the data file.
+    fn write_data_file(store: &Store, json: &serde_json::Value) {
+        fs::create_dir_all(store.path().parent().expect("has parent")).expect("mkdir");
+        fs::write(store.path(), json.to_string()).expect("write data file");
+    }
+
+    #[test]
+    fn newer_version_with_known_layout_is_refused() {
+        let (_dir, store) = temp_store();
+        let mut json = serde_json::to_value(TodoData::default()).expect("serialize");
+        json["format_version"] = (FORMAT_VERSION + 1).into();
+        write_data_file(&store, &json);
+
+        let error = store.load().expect_err("newer file must be refused");
+
+        assert!(matches!(
+            error,
+            StoreError::UnsupportedVersion { found, .. } if found == FORMAT_VERSION + 1
+        ));
+    }
+
+    #[test]
+    fn newer_version_with_unknown_layout_is_refused_not_corrupt() {
+        let (_dir, store) = temp_store();
+        let json = serde_json::json!({
+            "format_version": FORMAT_VERSION + 1,
+            "items": ["a layout this release doesn't know"],
+        });
+        write_data_file(&store, &json);
+
+        let error = store.load().expect_err("newer file must be refused");
+
+        assert!(matches!(error, StoreError::UnsupportedVersion { .. }));
+    }
+
+    #[test]
+    fn current_version_loads() {
+        let (_dir, store) = temp_store();
+        let json = serde_json::to_value(TodoData::default()).expect("serialize");
+        write_data_file(&store, &json);
+
+        let data = store.load().expect("current format loads");
+
+        assert_eq!(data.format_version(), FORMAT_VERSION);
     }
 }

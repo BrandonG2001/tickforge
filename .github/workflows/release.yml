@@ -1,0 +1,87 @@
+name: Release
+
+# Pushing a tag such as `v0.2.0` builds portable archives for every platform and publishes
+# them as a GitHub release, with that version's CHANGELOG section as the release notes.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI libraries
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+          libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - run: cargo build --release --locked
+      - name: Package portable archive
+        run: |
+          name="tickforge-${GITHUB_REF_NAME}-${{ matrix.platform }}-portable"
+          mkdir "$name"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
+          # An empty `portable` file makes the app keep its data next to the executable.
+          touch "$name/portable"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/tickforge.exe "$name/"
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            cp target/release/tickforge "$name/"
+            # tar keeps the executable bit, which a zip made here would lose.
+            tar -czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: tickforge-*-portable.*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches Cargo.toml
+        run: |
+          crate_version="$(grep -m1 '^version' Cargo.toml | cut -d '"' -f 2)"
+          if [ "v${crate_version}" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
+            exit 1
+          fi
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          awk -v header="## [${GITHUB_REF_NAME#v}]" '
+            index($0, header) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "No CHANGELOG section for $GITHUB_REF_NAME"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md

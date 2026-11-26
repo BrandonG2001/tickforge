@@ -627,6 +627,20 @@ mod tests {
     }
 
     #[test]
+    fn newer_format_disables_saving_and_leaves_file_untouched() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        let contents = br#"{"format_version": 999, "future": true}"#;
+        fs::write(store.path(), contents).expect("write file");
+
+        let (_, saving, notice) = load_or_recover(&store);
+
+        assert!(!saving);
+        assert!(notice.is_some_and(|text| text.contains("update Tickforge")));
+        assert_eq!(fs::read(store.path()).expect("file still there"), contents);
+    }
+
+    #[test]
     fn unreadable_path_disables_saving() {
         let dir = tempfile::tempdir().expect("temp dir");
         // A directory where the file should be cannot be read as a file.

@@ -6,8 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-25
+
 ### Added
 
+- Dual MIT OR Apache-2.0 license (`LICENSE-MIT`, `LICENSE-APACHE`).
+- Data files written by a newer release are refused with a clear "please update" message and
+  left untouched, and saving is turned off for that session, so an older release can never
+  drop data it doesn't understand.
+- Release workflow: pushing a `v*` tag builds portable archives for Windows x64, Linux x64, and
+  Linux ARM64 and publishes them as a GitHub release.
+- CI job that checks the project still builds with the minimum supported Rust version (1.95).
 - App icon, embedded in the Windows executable and used as the window and taskbar icon on all
   platforms.
 - Headless GUI tests with `egui_kittest` covering adding tasks, keyboard shortcuts, smart-list

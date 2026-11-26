@@ -113,12 +113,18 @@ sudo apt install libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxr
 ARM64 Linux, such as a Raspberry Pi 4 or 5, builds the same way. Run `cargo build --release`
 on the device itself.
 
-### Making a portable release
+### Making a release
 
-1. Build the app with `cargo build --release`.
-2. Copy `target/release/tickforge` (on Windows, `tickforge.exe`) into an empty folder.
-3. Put an empty file named `portable` in the same folder.
-4. Zip the folder.
+1. Move the `[Unreleased]` section of `CHANGELOG.md` under a new version heading, and set the
+   same `version` in `Cargo.toml`.
+2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+
+The release workflow then builds portable archives for Windows x64, Linux x64, and Linux ARM64
+and publishes them as a GitHub release, using that version's changelog section as the notes.
+It stops if the tag doesn't match `Cargo.toml` or the changelog has no section for it.
+
+To make a portable build by hand, copy `target/release/tickforge` (on Windows,
+`tickforge.exe`) into an empty folder next to an empty file named `portable`.
 
 ## Project layout
 
@@ -140,6 +146,11 @@ src/
     tasks.rs     task list pane
     details.rs   task editor panel
 ```
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT),
+at your option.
 
 ## Not yet supported
 

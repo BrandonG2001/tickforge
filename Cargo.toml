@@ -1,9 +1,11 @@
 [package]
 name = "tickforge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A local-first desktop to-do app (lists, My Day, important, planned, steps, notes)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/BrandonG2001/tickforge"
 
 [dependencies]
 # Application-level error handling with context messages (used by `main`).

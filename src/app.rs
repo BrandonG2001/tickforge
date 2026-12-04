@@ -11,17 +11,22 @@ mod details;
 mod sidebar;
 mod tasks;
 
+use std::borrow::Cow;
+use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Key, Modifiers, Ui, ViewportCommand};
 use jiff::civil::{Date, DateTime};
 use jiff::{Timestamp, Zoned};
 
+use crate::import::{ImportContext, import_ms_todo};
 use crate::model::{ListId, SortOrder, Task, TaskId, TodoData, View, ViewCounts, ViewTasks};
 use crate::notifier::{DesktopNotifier, Notifier};
-use crate::store::{Store, StoreError};
+use crate::store::{FileStamp, SetAside, Store, StoreError};
 use crate::theme::ThemeChoice;
 use crate::tray::{Tray, TrayCommand, TrayError};
+use crate::watcher::FileWatcher;
 
 /// Longest wait between reminder checks, so a clock change (sleep, time zone) is noticed.
 const REMINDER_POLL: Duration = Duration::from_secs(60);
@@ -123,6 +128,10 @@ pub struct TodoApp {
     tray: Option<Tray>,
     /// Set by the tray's "Quit", so the next close request really closes.
     quitting: bool,
+    /// Reports changes to the data file by other programs; `None` if the OS refused.
+    watcher: Option<FileWatcher>,
+    /// The data file as this app last loaded or saved it.
+    disk_stamp: Option<FileStamp>,
 }
 
 impl TodoApp {
@@ -140,7 +149,9 @@ impl TodoApp {
         ctx.set_zoom_factor(data.settings().zoom.clamp(MIN_ZOOM, MAX_ZOOM));
         let today = Zoned::now().date();
         let inbox = data.inbox();
-        Self {
+        let disk_stamp = store.stamp();
+        let watcher = FileWatcher::new(store.path(), ctx);
+        let mut app = Self {
             data,
             store,
             saving_enabled,
@@ -164,6 +175,74 @@ impl TodoApp {
             notifier: Box::new(DesktopNotifier),
             tray: None,
             quitting: false,
+            watcher: None,
+            disk_stamp,
+        };
+        match watcher {
+            Ok(watcher) => app.watcher = Some(watcher),
+            Err(error) => app.add_notice(&format!(
+                "Changes other programs make to your tasks file won't be picked up: {error}."
+            )),
+        }
+        app
+    }
+
+    /// React to another program changing the data file.
+    ///
+    /// With no unsaved edits here, the file is reloaded. If both sides changed, this app's
+    /// version wins and the other is kept beside it as a conflict copy, so nothing is lost.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - egui context, to apply a reloaded zoom level
+    fn sync_with_disk(&mut self, ctx: &Context) {
+        let stamp = self.store.stamp();
+        // Our own save, a deletion, or a session that must not write: nothing to do.
+        if stamp.is_none() || stamp == self.disk_stamp || !self.saving_enabled {
+            return;
+        }
+        if self.dirty_since.is_some() {
+            match self.store.set_aside(SetAside::Conflict, Timestamp::now()) {
+                Ok(backup) => self.add_notice(&format!(
+                    "Another program changed your tasks while you had unsaved edits. Your \
+                     version was kept; theirs was saved as {}.",
+                    backup.display()
+                )),
+                Err(error) => self.add_notice(&error.to_string()),
+            }
+            self.save_now();
+            return;
+        }
+        match self.store.load() {
+            Ok(data) => {
+                self.data = data;
+                self.disk_stamp = stamp;
+                ctx.set_zoom_factor(self.data.settings().zoom.clamp(MIN_ZOOM, MAX_ZOOM));
+                if let View::List(id) = self.view
+                    && self.data.list_index(id).is_none()
+                {
+                    self.view = View::List(self.data.inbox());
+                }
+                self.selected = self
+                    .selected
+                    .filter(|&id| self.data.task_index(id).is_some());
+                // Invalidate the caches without scheduling a save of what was just read.
+                self.revision += 1;
+                self.add_notice("Reloaded your tasks after another program changed them.");
+            }
+            // Probably caught mid-write (or locked) by a sync tool: its final write raises
+            // another change event, which tries again.
+            Err(StoreError::Parse { .. } | StoreError::Read { .. }) => {}
+            Err(error @ StoreError::UnsupportedVersion { .. }) => {
+                self.saving_enabled = false;
+                self.add_notice(&format!("{error}. Changes will not be saved this session."));
+            }
+            Err(
+                error @ (StoreError::NoDataDir
+                | StoreError::ExeLocation(_)
+                | StoreError::Write { .. }
+                | StoreError::Serialize(_)),
+            ) => self.add_notice(&error.to_string()),
         }
     }
 
@@ -188,6 +267,50 @@ impl TodoApp {
             Some(existing) => format!("{existing} {message}"),
             None => message.to_owned(),
         });
+    }
+
+    /// Import a Microsoft To Do export and show what was added.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The export file; its name becomes the list name for plain task pages
+    fn import_file(&mut self, path: &Path) {
+        // `to_string_lossy` borrows when the name is valid Unicode and copies only otherwise.
+        let list_name = path
+            .file_stem()
+            .map_or(Cow::Borrowed("Imported"), |stem| stem.to_string_lossy());
+        let now = Zoned::now();
+        let context = ImportContext {
+            fallback_list_name: &list_name,
+            now: &now,
+        };
+        let result = fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                import_ms_todo(&mut self.data, &bytes, &context).map_err(|error| error.to_string())
+            });
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) => {
+                self.notice = Some(format!("Could not import {}: {error}", path.display()));
+                return;
+            }
+        };
+        let mut message = format!(
+            "Imported {} tasks and {} new lists from Microsoft To Do.",
+            summary.tasks, summary.lists
+        );
+        if summary.repeats_dropped > 0 {
+            message.push_str(&format!(
+                " {} repeat patterns have no Tickforge equivalent and were left off.",
+                summary.repeats_dropped
+            ));
+        }
+        self.notice = Some(message);
+        if let Some(list) = summary.first_list {
+            self.select_view(View::List(list));
+        }
+        self.mark_changed();
     }
 
     /// Act on "Open" / "Quit" from the tray.
@@ -270,8 +393,9 @@ impl TodoApp {
         if !self.saving_enabled {
             return;
         }
-        if let Err(error) = self.store.save(&self.data) {
-            self.notice = Some(format!("Could not save your tasks: {error}"));
+        match self.store.save(&self.data) {
+            Ok(()) => self.disk_stamp = self.store.stamp(),
+            Err(error) => self.notice = Some(format!("Could not save your tasks: {error}")),
         }
     }
 
@@ -526,6 +650,9 @@ impl eframe::App for TodoApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.handle_tray_commands(ctx);
         self.close_to_tray(ctx);
+        if self.watcher.as_ref().is_some_and(FileWatcher::take_changed) {
+            self.sync_with_disk(ctx);
+        }
         self.fire_reminders(ctx);
         let Some(since) = self.dirty_since else {
             return;
@@ -588,23 +715,25 @@ impl eframe::App for TodoApp {
 fn load_or_recover(store: &Store) -> (TodoData, bool, Option<String>) {
     match store.load() {
         Ok(data) => (data, true, None),
-        Err(error @ StoreError::Parse { .. }) => match store.quarantine(Timestamp::now()) {
-            Ok(backup) => (
-                TodoData::default(),
-                true,
-                Some(format!(
-                    "{error}. It was moved to {} and a new list was started.",
-                    backup.display()
-                )),
-            ),
-            Err(backup_error) => (
-                TodoData::default(),
-                false,
-                Some(format!(
-                    "{error}. {backup_error}. Changes will not be saved."
-                )),
-            ),
-        },
+        Err(error @ StoreError::Parse { .. }) => {
+            match store.set_aside(SetAside::Corrupt, Timestamp::now()) {
+                Ok(backup) => (
+                    TodoData::default(),
+                    true,
+                    Some(format!(
+                        "{error}. It was moved to {} and a new list was started.",
+                        backup.display()
+                    )),
+                ),
+                Err(backup_error) => (
+                    TodoData::default(),
+                    false,
+                    Some(format!(
+                        "{error}. {backup_error}. Changes will not be saved."
+                    )),
+                ),
+            }
+        }
         Err(error) => (
             TodoData::default(),
             false,
@@ -780,6 +909,127 @@ mod tests {
             harness.state().next_reminder,
             Some((harness.state().revision, Some(later)))
         );
+    }
+
+    #[test]
+    fn importing_a_file_adds_tasks_and_shows_their_list() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        let path = dir.path().join("Groceries.json");
+        fs::write(
+            &path,
+            r#"{"value": [{"title": "Eggs"}, {"title": "Flour"}]}"#,
+        )
+        .expect("write export");
+
+        harness.state_mut().import_file(&path);
+        harness.run();
+
+        let app = harness.state();
+        let View::List(list) = app.view else {
+            panic!("an imported list should be shown, got {:?}", app.view);
+        };
+        assert_eq!(app.data.list_name(list), Some("Groceries"));
+        assert_eq!(app.data.tasks().len(), 2);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|text| text.contains("2 tasks"))
+        );
+    }
+
+    #[test]
+    fn importing_a_bad_file_explains_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        let path = dir.path().join("notes.json");
+        fs::write(&path, "not json").expect("write file");
+
+        harness.state_mut().import_file(&path);
+
+        let app = harness.state();
+        assert!(app.data.tasks().is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Could not import"))
+        );
+    }
+
+    /// Save the app's data now, then write `data` over the file as another program would.
+    fn external_write(harness: &mut Harness<'_, TodoApp>, data: &TodoData) {
+        harness.state_mut().save_now();
+        let store = harness.state().store.clone();
+        // Make sure the size differs too, in case the clock is coarse.
+        let mut json = serde_json::to_vec_pretty(data).expect("serialize");
+        json.extend_from_slice(b"\n\n");
+        fs::write(store.path(), json).expect("write as another program");
+    }
+
+    #[test]
+    fn external_change_is_reloaded_when_nothing_is_unsaved() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        let mut theirs = TodoData::default();
+        let inbox = theirs.inbox();
+        theirs
+            .add_task(inbox, "From my phone", Timestamp::UNIX_EPOCH)
+            .expect("inbox exists");
+        external_write(&mut harness, &theirs);
+
+        let ctx = harness.ctx.clone();
+        harness.state_mut().sync_with_disk(&ctx);
+        harness.run();
+
+        let app = harness.state();
+        assert_eq!(app.data.tasks()[0].title, "From my phone");
+        assert!(app.dirty_since.is_none(), "a reload is not re-saved");
+        assert_eq!(shown_titles(&harness), ["From my phone"]);
+    }
+
+    #[test]
+    fn external_change_during_unsaved_edits_keeps_both() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        // Drive the check by hand: the real watcher would race the typing below.
+        harness.state_mut().watcher = None;
+        harness.run();
+        external_write(&mut harness, &TodoData::default());
+        add_task_via_ui(&mut harness, "Typed here");
+        assert!(harness.state().dirty_since.is_some());
+
+        let ctx = harness.ctx.clone();
+        harness.state_mut().sync_with_disk(&ctx);
+
+        let app = harness.state();
+        assert_eq!(app.data.tasks()[0].title, "Typed here");
+        let saved = app.store.load().expect("ours saved");
+        assert_eq!(saved.tasks()[0].title, "Typed here");
+        let conflict_copies = fs::read_dir(dir.path())
+            .expect("list dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("conflict"))
+            .count();
+        assert_eq!(conflict_copies, 1);
+    }
+
+    #[test]
+    fn own_save_is_not_mistaken_for_an_external_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_task_via_ui(&mut harness, "Mine");
+        harness.state_mut().save_now();
+        let before = harness.state().revision;
+
+        let ctx = harness.ctx.clone();
+        harness.state_mut().sync_with_disk(&ctx);
+
+        assert_eq!(harness.state().revision, before);
+        assert!(harness.state().notice.is_none());
     }
 
     #[test]

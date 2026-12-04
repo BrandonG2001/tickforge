@@ -26,6 +26,12 @@ All notable changes to this project are documented here. The format follows
 - Tray icon: closing the window hides Tickforge to the tray so reminders keep firing; the tray
   menu has "Open Tickforge" and "Quit". A "Keep running in tray" checkbox turns this off. On
   Linux the tray talks D-Bus directly, so it needs no GTK or appindicator libraries.
+- Import from Microsoft To Do: "Import from Microsoft To Do..." reads Microsoft Graph JSON
+  (lists, tasks, steps, notes, importance, due dates, completion, reminders, and the repeats
+  Tickforge can express). `scripts/export-ms-todo.ps1` saves that JSON for you.
+- Reload on outside changes: when another program (such as a sync tool) changes `todo.json`,
+  Tickforge reloads it. If you had unsaved edits, yours are kept and the other version is saved
+  beside it as a conflict copy.
 
 ### Fixed
 

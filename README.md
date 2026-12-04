@@ -73,6 +73,34 @@ a synced folder.
 
 To back up your tasks, copy `todo.json`.
 
+### Using Tickforge on several computers
+
+Put Tickforge in portable mode inside a folder that a sync tool (Syncthing, Dropbox, OneDrive)
+keeps in step between your computers. Tickforge notices when the sync tool updates `todo.json`
+and reloads it straight away. If you had unsaved edits at that moment, your version is kept and
+the other one is saved next to it as `todo.conflict-<number>.json`, so nothing is lost. Merge
+conflict copies by hand. Edits are saved under a second after you make them, so conflicts only
+happen when two computers change tasks at the same moment.
+
+## Importing from Microsoft To Do
+
+1. Export your tasks with [`scripts/export-ms-todo.ps1`](scripts/export-ms-todo.ps1). It needs
+   PowerShell 7.5 or later on Windows or Linux, and Microsoft's Graph sign-in module, installed
+   once with `Install-Module Microsoft.Graph.Authentication -Scope CurrentUser`. Run
+   `./export-ms-todo.ps1`, sign in when the browser opens (read-only access to your tasks), and
+   it saves `ms-todo-export.json`.
+2. In Tickforge, click **Import from Microsoft To Do...** at the bottom of the sidebar and pick
+   that file.
+
+Your To Do "Tasks" list goes into Tickforge's Tasks list; every other list is created new.
+Titles, notes, steps, importance, due dates, completion, reminders and most repeats come across.
+Repeats that Tickforge can't express (such as "the second Tuesday of every month") are left
+off, and the import message says how many. "Flagged email" is skipped. Reminders already in the
+past don't go off again.
+
+A tasks page saved straight from Graph Explorer (`GET /me/todo/lists/{id}/tasks`) also works;
+its tasks go into a new list named after the file.
+
 ## Adding Tickforge to the Linux application menu
 
 The Linux release archive runs as-is in portable mode. To add Tickforge, with its icon, to the
@@ -150,6 +178,7 @@ To make a portable build by hand, copy `target/release/tickforge` (on Windows,
 ## Project layout
 
 ```
+scripts/         export-ms-todo.ps1: saves Microsoft To Do data for importing
 assets/          app icon (PNG for the window, ICO for the Windows exe), Linux menu entry
                  (tickforge.desktop) and its installer (install-linux.sh)
 benches/
@@ -158,11 +187,15 @@ build.rs         embeds the icon into the Windows executable
 src/
   main.rs        window setup and icon
   lib.rs         module list
-  model.rs       tasks, lists, views, sorting, search (pure logic, heavily tested)
+  model.rs       tasks, lists, views, sorting, search, repeats, reminders (pure logic)
   store.rs       JSON load / atomic save / portable-mode detection
+  import.rs      Microsoft To Do (Graph JSON) import
+  notifier.rs    desktop notifications for reminders
+  tray.rs        tray icon with Open / Quit
+  watcher.rs     notices other programs changing todo.json
   theme.rs       colour themes
   widgets.rs     star toggle, sidebar rows, friendly dates
-  app.rs         app state, caching, saving, zoom
+  app.rs         app state, caching, saving, zoom, reminders, reload
   app/
     sidebar.rs   search box, smart views, lists
     tasks.rs     task list pane
@@ -178,5 +211,4 @@ at your option.
 
 These Microsoft To Do features aren't implemented:
 
-- sync between devices
-- importing from Microsoft To Do
+- built-in sync between devices (a synced folder works instead; see above)

@@ -18,8 +18,12 @@ eframe = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["datepicker"] }
 # Dates, timestamps, and time zones.
 jiff = { version = "0.2.35", features = ["serde"] }
+# Watches the data file so changes from other programs (sync tools) are reloaded.
+notify = "9.0.0"
 # Desktop notifications for reminders (D-Bus on Linux, toast notifications on Windows).
 notify-rust = "4.19.0"
+# Native "open file" dialog for importing (XDG portal over D-Bus on Linux, no GTK).
+rfd = "0.18.0"
 # (De)serialization of the JSON data file.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

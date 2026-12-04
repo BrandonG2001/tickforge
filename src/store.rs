@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use directories::ProjectDirs;
 use jiff::Timestamp;
@@ -71,6 +72,24 @@ pub enum StoreError {
         /// Format version found in the file.
         found: u32,
     },
+}
+
+/// Modification time and size of the data file at one moment (see [`Store::stamp`]).
+///
+/// The size is included because some file systems record times only to the second or two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+/// Why the data file is being moved aside (see [`Store::set_aside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetAside {
+    /// It could not be parsed.
+    Corrupt,
+    /// Another program changed it while this app had unsaved changes.
+    Conflict,
 }
 
 /// Only the version field of a data file. Serde skips every other field, so this parses even
@@ -193,19 +212,38 @@ impl Store {
             })
     }
 
-    /// Move an unreadable data file aside so it is never overwritten, returning its new path.
+    /// When and at what size the data file was last written, to tell another program's
+    /// change from our own save.
+    ///
+    /// # Returns
+    ///
+    /// The stamp, or `None` if the file does not exist or cannot be inspected
+    pub fn stamp(&self) -> Option<FileStamp> {
+        let metadata = fs::metadata(&self.path).ok()?;
+        Some(FileStamp {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+
+    /// Move the data file aside so it is never overwritten, returning its new path.
     ///
     /// # Arguments
     ///
+    /// * `reason` - Why, which also names the backup file
     /// * `now` - Used to build a unique backup file name
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Write`] if the rename fails.
-    pub fn quarantine(&self, now: Timestamp) -> Result<PathBuf, StoreError> {
+    pub fn set_aside(&self, reason: SetAside, now: Timestamp) -> Result<PathBuf, StoreError> {
+        let label = match reason {
+            SetAside::Corrupt => "corrupt",
+            SetAside::Conflict => "conflict",
+        };
         let backup = self
             .path
-            .with_extension(format!("corrupt-{}.json", now.as_second()));
+            .with_extension(format!("{label}-{}.json", now.as_second()));
         fs::rename(&self.path, &backup).map_err(|source| StoreError::Write {
             path: backup.clone(),
             source,
@@ -266,6 +304,34 @@ mod tests {
     }
 
     #[test]
+    fn stamp_tracks_writes() {
+        let (_dir, store) = temp_store();
+        assert_eq!(store.stamp(), None);
+
+        store.save(&TodoData::default()).expect("save");
+        let first = store.stamp();
+        let mut data = TodoData::default();
+        data.add_list("Longer file");
+        store.save(&data).expect("save");
+
+        assert!(first.is_some());
+        assert_ne!(store.stamp(), first);
+    }
+
+    #[test]
+    fn conflict_copy_is_named_for_its_reason() {
+        let (_dir, store) = temp_store();
+        store.save(&TodoData::default()).expect("save");
+
+        let backup = store
+            .set_aside(SetAside::Conflict, Timestamp::UNIX_EPOCH)
+            .expect("set aside succeeds");
+
+        assert!(backup.ends_with("todo.conflict-0.json"));
+        assert!(backup.is_file() && !store.path().exists());
+    }
+
+    #[test]
     fn corrupt_file_is_reported_and_quarantined() {
         let (_dir, store) = temp_store();
         fs::create_dir_all(store.path().parent().expect("has parent")).expect("mkdir");
@@ -273,8 +339,8 @@ mod tests {
 
         let error = store.load().expect_err("corrupt file must fail");
         let backup = store
-            .quarantine(Timestamp::UNIX_EPOCH)
-            .expect("quarantine succeeds");
+            .set_aside(SetAside::Corrupt, Timestamp::UNIX_EPOCH)
+            .expect("set aside succeeds");
 
         assert!(matches!(error, StoreError::Parse { .. }));
         assert!(!store.path().exists());

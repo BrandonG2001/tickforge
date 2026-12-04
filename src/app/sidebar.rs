@@ -1,6 +1,7 @@
 //! Left sidebar: search, smart views, and user lists.
 
 use eframe::egui::{Key, ScrollArea, TextEdit, Ui};
+use rfd::FileDialog;
 
 use super::{Confirm, TodoApp};
 use crate::model::View;
@@ -41,6 +42,17 @@ impl TodoApp {
                 }
                 ui.add_space(6.0);
                 self.new_list_input(ui);
+                ui.add_space(6.0);
+                if ui.button("Import from Microsoft To Do...").clicked() {
+                    // A native, modal "open file" dialog; it blocks until the user picks.
+                    let picked = FileDialog::new()
+                        .set_title("Import a Microsoft To Do export")
+                        .add_filter("Microsoft To Do export", &["json"])
+                        .pick_file();
+                    if let Some(path) = picked {
+                        self.import_file(&path);
+                    }
+                }
             });
     }
 

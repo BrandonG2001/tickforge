@@ -22,6 +22,15 @@ Runs on Windows x64 and Linux (x64 and ARM64).
   - a due date, picked from a calendar or with the Today / Tomorrow / Next week shortcuts
   - an importance star
   - a place in My Day
+  - a repeat: daily, weekdays, weekly, monthly, yearly, or every N days. Completing a repeating
+    task adds the next one, with its steps unticked, due on the next date after today.
+  - a reminder at a date and time, shown as a desktop notification. A repeating task's reminder
+    moves along with its due date.
+- **Keeps running in the tray**: closing the window hides it to a tray icon so reminders still
+  fire. Click the icon or pick **Open Tickforge** to bring the window back, and **Quit** to exit.
+  Untick **Keep running in tray** to make closing the window quit instead. Reminders missed while
+  Tickforge wasn't running are shown when it next starts. On GNOME, the tray icon needs the
+  AppIndicator extension (installed by default on Ubuntu); without a tray, closing quits.
 - If a task's due date has passed, the date shows in red.
 - When you add a task from a smart list, it gets that list's property. For example, a task added
   in My Day goes into My Day.
@@ -104,6 +113,7 @@ frame doesn't run these queries at all.
 | One list, by importance         | 12 µs   |
 | Search across all tasks         | 0.35 ms |
 | Sidebar counts                  | 33 µs   |
+| Next reminder to wait for       | 10 µs   |
 
 These were measured on the development machine (Windows x64).
 
@@ -168,7 +178,5 @@ at your option.
 
 These Microsoft To Do features aren't implemented:
 
-- reminders and notifications
-- repeating tasks
 - sync between devices
 - importing from Microsoft To Do

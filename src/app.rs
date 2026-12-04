@@ -13,13 +13,18 @@ mod tasks;
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Context, Key, Modifiers, Ui};
-use jiff::civil::Date;
+use eframe::egui::{self, Context, Key, Modifiers, Ui, ViewportCommand};
+use jiff::civil::{Date, DateTime};
 use jiff::{Timestamp, Zoned};
 
 use crate::model::{ListId, SortOrder, Task, TaskId, TodoData, View, ViewCounts, ViewTasks};
+use crate::notifier::{DesktopNotifier, Notifier};
 use crate::store::{Store, StoreError};
 use crate::theme::ThemeChoice;
+use crate::tray::{Tray, TrayCommand, TrayError};
+
+/// Longest wait between reminder checks, so a clock change (sleep, time zone) is noticed.
+const REMINDER_POLL: Duration = Duration::from_secs(60);
 
 /// Wait this long after the first unsaved change before writing to disk, so bursts of edits
 /// (such as typing) become one write.
@@ -111,6 +116,13 @@ pub struct TodoApp {
     applied_theme: Option<ThemeChoice>,
     view_cache: ViewCache,
     counts_cache: CountsCache,
+    /// Earliest waiting reminder, cached per data revision.
+    next_reminder: Option<(u64, Option<DateTime>)>,
+    notifier: Box<dyn Notifier>,
+    /// `None` when the system has no tray; closing the window then quits.
+    tray: Option<Tray>,
+    /// Set by the tray's "Quit", so the next close request really closes.
+    quitting: bool,
 }
 
 impl TodoApp {
@@ -148,7 +160,97 @@ impl TodoApp {
             applied_theme: None,
             view_cache: ViewCache::default(),
             counts_cache: CountsCache::default(),
+            next_reminder: None,
+            notifier: Box::new(DesktopNotifier),
+            tray: None,
+            quitting: false,
         }
+    }
+
+    /// Attach the tray icon, or explain in the banner why there is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `tray` - The created tray, or why it could not be created
+    pub fn with_tray(mut self, tray: Result<Tray, TrayError>) -> Self {
+        match tray {
+            Ok(tray) => self.tray = Some(tray),
+            Err(error) => self.add_notice(&format!(
+                "No tray icon ({error}), so closing the window quits and reminders stop."
+            )),
+        }
+        self
+    }
+
+    /// Show `message` in the banner, after any message already there.
+    fn add_notice(&mut self, message: &str) {
+        self.notice = Some(match self.notice.take() {
+            Some(existing) => format!("{existing} {message}"),
+            None => message.to_owned(),
+        });
+    }
+
+    /// Act on "Open" / "Quit" from the tray.
+    fn handle_tray_commands(&mut self, ctx: &Context) {
+        while let Some(command) = self.tray.as_ref().and_then(Tray::try_command) {
+            match command {
+                TrayCommand::Show => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayCommand::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Turn closing the window into hiding it, while a tray icon can bring it back.
+    fn close_to_tray(&self, ctx: &Context) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested
+            && self.tray.is_some()
+            && self.data.settings().close_to_tray
+            && !self.quitting
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+    }
+
+    /// Show every reminder that is due, then sleep until the next one.
+    fn fire_reminders(&mut self, ctx: &Context) {
+        let next = match self.next_reminder {
+            Some((revision, next)) if revision == self.revision => next,
+            _ => {
+                let next = self.data.next_reminder();
+                self.next_reminder = Some((self.revision, next));
+                next
+            }
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let now = Zoned::now().datetime();
+        if next > now {
+            let wait = now.duration_until(next).unsigned_abs();
+            ctx.request_repaint_after(wait.min(REMINDER_POLL));
+            return;
+        }
+
+        let due = self.data.take_due_reminders(now);
+        let titles: Vec<&str> = due
+            .iter()
+            .map(|&index| self.data.tasks()[index].title.as_str())
+            .collect();
+        for title in &titles {
+            self.notifier.notify(title);
+        }
+        let message = format!("Reminder: {}", titles.join(", "));
+        self.add_notice(&message);
+        self.mark_changed();
+        ctx.request_repaint();
     }
 
     /// Record a change to tasks or lists: invalidates caches and schedules a save.
@@ -240,6 +342,17 @@ impl TodoApp {
         if undo_requested {
             self.undo_delete();
         }
+    }
+
+    /// Complete or reopen a task; completing a repeating one adds its next occurrence.
+    fn set_done(&mut self, id: TaskId, done: bool) {
+        if let Err(error) = self
+            .data
+            .set_task_done(id, done, Timestamp::now(), self.today)
+        {
+            self.notice = Some(error.to_string());
+        }
+        self.mark_changed();
     }
 
     /// Put the pending deleted task back and select it.
@@ -408,8 +521,12 @@ impl TodoApp {
 }
 
 impl eframe::App for TodoApp {
-    /// Runs every frame, even while the window is hidden: handles debounced saving.
+    /// Runs every frame, even while the window is hidden: tray commands, closing to the tray,
+    /// reminders, and debounced saving.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_commands(ctx);
+        self.close_to_tray(ctx);
+        self.fire_reminders(ctx);
         let Some(since) = self.dirty_since else {
             return;
         };
@@ -504,7 +621,10 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable as _;
 
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+    use crate::model::{Recurrence, Reminder};
 
     const ADD_TASK_HINT: &str = "+ Add a task (Ctrl+N)";
 
@@ -598,6 +718,163 @@ mod tests {
         drag_row(&mut harness, "third", "first");
 
         assert_eq!(shown_titles(&harness), ["second", "first", "third"]);
+    }
+
+    /// Records reminders instead of showing them. `Arc<Mutex<..>>` lets the test keep a
+    /// handle to the same list the app writes to.
+    #[derive(Debug, Clone, Default)]
+    struct RecordingNotifier(Arc<Mutex<Vec<String>>>);
+
+    impl Notifier for RecordingNotifier {
+        fn notify(&self, task_title: &str) {
+            self.0
+                .lock()
+                .expect("not poisoned")
+                .push(task_title.to_owned());
+        }
+    }
+
+    #[test]
+    fn due_reminder_is_shown_once_and_marked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_task_via_ui(&mut harness, "Call the bank");
+        let shown = RecordingNotifier::default();
+        let app = harness.state_mut();
+        app.notifier = Box::new(shown.clone());
+        let past = Zoned::now().datetime().yesterday().expect("valid date");
+        app.data.tasks_mut()[0].reminder = Some(Reminder::new(past));
+        app.mark_changed();
+
+        harness.run();
+        harness.run();
+
+        assert_eq!(*shown.0.lock().expect("not poisoned"), ["Call the bank"]);
+        let app = harness.state();
+        assert!(app.data.tasks()[0].reminder.is_some_and(|r| r.notified));
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|text| text.contains("Call the bank"))
+        );
+    }
+
+    #[test]
+    fn future_reminder_is_not_shown_yet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_task_via_ui(&mut harness, "Call the bank");
+        let shown = RecordingNotifier::default();
+        let app = harness.state_mut();
+        app.notifier = Box::new(shown.clone());
+        let later = Zoned::now().datetime().tomorrow().expect("valid date");
+        app.data.tasks_mut()[0].reminder = Some(Reminder::new(later));
+        app.mark_changed();
+
+        harness.run();
+
+        assert!(shown.0.lock().expect("not poisoned").is_empty());
+        assert_eq!(
+            harness.state().next_reminder,
+            Some((harness.state().revision, Some(later)))
+        );
+    }
+
+    #[test]
+    fn tray_quit_lets_the_window_close() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        let (sender, tray) = Tray::fake();
+        harness.state_mut().tray = Some(tray);
+        harness.run();
+        assert!(!harness.state().quitting);
+
+        sender.send(TrayCommand::Quit).expect("app alive");
+        harness.run();
+
+        assert!(harness.state().quitting);
+    }
+
+    #[test]
+    fn tray_failure_is_explained_in_the_banner() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        let error = TrayError::Icon(
+            tray_icon::Icon::from_rgba(Vec::new(), 1, 1).expect_err("empty image is invalid"),
+        );
+
+        let harness = Harness::builder()
+            .build_eframe(|creation| TodoApp::new(&creation.egui_ctx, store).with_tray(Err(error)));
+
+        let app = harness.state();
+        assert!(app.tray.is_none());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|text| text.contains("closing"))
+        );
+    }
+
+    #[test]
+    fn tray_setting_only_shows_with_a_tray() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        assert!(harness.query_by_label("Keep running in tray").is_none());
+
+        harness.state_mut().tray = Some(Tray::fake().1);
+        harness.run();
+        harness.get_by_label("Keep running in tray").click();
+        harness.run();
+
+        assert!(!harness.state().data.settings().close_to_tray);
+    }
+
+    #[test]
+    fn picking_a_repeat_sets_it_and_a_due_date() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_task_via_ui(&mut harness, "Water plants");
+        open_task(&mut harness, "Water plants");
+
+        harness.get_by_label("Repeat").click();
+        harness.run();
+        harness.get_by_label("Daily").click();
+        harness.run();
+
+        let app = harness.state();
+        let task = &app.data.tasks()[0];
+        assert_eq!(task.recurrence, Some(Recurrence::Daily));
+        assert_eq!(task.due, Some(app.today));
+    }
+
+    #[test]
+    fn completing_a_repeating_task_row_adds_the_next_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_task_via_ui(&mut harness, "Water plants");
+        let today = harness.state().today;
+        let task = &mut harness.state_mut().data.tasks_mut()[0];
+        task.recurrence = Some(Recurrence::Daily);
+        task.due = Some(today);
+        harness.state_mut().mark_changed();
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::Role::CheckBox, "Water plants")
+            .click();
+        harness.run();
+
+        let tasks = harness.state().data.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].is_done());
+        assert!(!tasks[1].is_done());
+        assert_eq!(tasks[1].due, today.tomorrow().ok());
+        assert_eq!(shown_titles(&harness), ["Water plants"]);
     }
 
     #[test]

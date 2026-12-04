@@ -10,7 +10,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use jiff::Timestamp;
 use jiff::civil::date;
 use tickforge::model::{
-    ListId, SortOrder, TodoData, View, ViewCounts, ViewTasks, contains_ignore_case,
+    ListId, Reminder, SortOrder, TodoData, View, ViewCounts, ViewTasks, contains_ignore_case,
 };
 
 /// Number of tasks in the benchmark data set (far more than a typical user has).
@@ -37,6 +37,7 @@ fn sample_data() -> (TodoData, ListId) {
         // `then_some` turns a bool into an Option: Some(value) if true, None if false.
         task.due = (number % 3 == 0).then_some(date(2026, 1, 1 + (number % 28) as i8));
         task.my_day = (number % 11 == 0).then_some(today);
+        task.reminder = (number % 5 == 0).then(|| Reminder::new(today.at(9, 0, 0, 0)));
         if number % 4 == 0 {
             task.set_done(true, Timestamp::UNIX_EPOCH);
         }
@@ -91,6 +92,11 @@ fn bench_model(criterion: &mut Criterion) {
 
     criterion.bench_function("count_views", |bencher| {
         bencher.iter(|| data.count_views(black_box(today), &mut counts));
+    });
+
+    // Re-run after every change to find when to wake up for the next reminder.
+    criterion.bench_function("next_reminder", |bencher| {
+        bencher.iter(|| black_box(&data).next_reminder());
     });
 
     let long_text = "Remember to ".repeat(50) + "buy MILK";

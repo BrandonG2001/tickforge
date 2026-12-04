@@ -6,6 +6,8 @@
 
 pub mod app;
 pub mod model;
+pub mod notifier;
 pub mod store;
 pub mod theme;
+pub mod tray;
 pub mod widgets;

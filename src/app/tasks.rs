@@ -137,6 +137,17 @@ impl TodoApp {
                 .response
                 .labelled_by(label.id);
         });
+        if self.tray.is_some() {
+            let mut close_to_tray = self.data.settings().close_to_tray;
+            let toggled = ui
+                .checkbox(&mut close_to_tray, "Keep running in tray")
+                .on_hover_text("Closing the window hides it to the tray, so reminders still fire")
+                .changed();
+            if toggled {
+                self.data.settings_mut().close_to_tray = close_to_tray;
+                self.mark_dirty();
+            }
+        }
         if theme != old_theme {
             self.data.settings_mut().theme = theme;
             self.mark_dirty();
@@ -288,18 +299,13 @@ impl TodoApp {
         if row.response.clicked() {
             self.select_task(id);
         }
-        let task = &mut self.data.tasks_mut()[index];
-        let mut changed = false;
-        if done != task.is_done() {
-            task.set_done(done, Timestamp::now());
-            changed = true;
-        }
         if toggle_star {
+            let task = &mut self.data.tasks_mut()[index];
             task.important = !task.important;
-            changed = true;
-        }
-        if changed {
             self.mark_changed();
+        }
+        if done != self.data.tasks()[index].is_done() {
+            self.set_done(id, done);
         }
         row.response
     }
@@ -310,7 +316,12 @@ impl TodoApp {
         let has_due = task.due.is_some();
         let has_steps = !task.steps.is_empty();
         let in_my_day = task.is_in_my_day(today) && self.view != View::MyDay;
-        if !(show_list || has_due || has_steps || in_my_day || !task.notes.is_empty()) {
+        // Only reminders still to come are worth a line.
+        let reminder = task
+            .reminder
+            .filter(|reminder| !reminder.notified && !task.is_done());
+        let has_extras = task.recurrence.is_some() || reminder.is_some() || !task.notes.is_empty();
+        if !(show_list || has_due || has_steps || in_my_day || has_extras) {
             return;
         }
 
@@ -331,6 +342,16 @@ impl TodoApp {
                     text.weak()
                 };
                 ui.label(text);
+            }
+            if let Some(reminder) = reminder {
+                ui.label(small(&format!(
+                    "Reminder {} {}",
+                    relative_date(reminder.at.date(), today),
+                    reminder.at.strftime("%-H:%M")
+                )));
+            }
+            if let Some(recurrence) = task.recurrence {
+                ui.label(small(&format!("Repeats: {}", recurrence.label())));
             }
             if has_steps {
                 ui.label(small(&format!(

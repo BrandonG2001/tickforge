@@ -18,11 +18,16 @@ eframe = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["datepicker"] }
 # Dates, timestamps, and time zones.
 jiff = { version = "0.2.35", features = ["serde"] }
+# Desktop notifications for reminders (D-Bus on Linux, toast notifications on Windows).
+notify-rust = "4.19.0"
 # (De)serialization of the JSON data file.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # Library error types.
 thiserror = "2.0.21"
+# Tray icon that keeps the app running for reminders after the window is closed. The `ksni`
+# backend talks D-Bus directly on Linux, so no GTK or appindicator system libraries are needed.
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 
 [build-dependencies]
 # Embeds the icon into the Windows executable (the build script skips it on other targets).

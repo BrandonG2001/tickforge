@@ -3,10 +3,12 @@
 //! Everything here is pure data and logic with no UI or file-system access, which keeps it
 //! easy to unit test.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::num::NonZeroU16;
 
-use jiff::Timestamp;
-use jiff::civil::Date;
+use jiff::civil::{Date, DateTime, Weekday};
+use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,7 +18,8 @@ use crate::theme::ThemeChoice;
 ///
 /// * 1 - first release
 /// * 2 - manual task order (`Task::position`) and a sort order per list and smart view
-pub const FORMAT_VERSION: u32 = 2;
+/// * 3 - repeating tasks (`Task::recurrence`) and reminders (`Task::reminder`)
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Name given to the built-in list that cannot be deleted.
 const INBOX_NAME: &str = "Tasks";
@@ -64,6 +67,154 @@ pub struct Step {
     pub done: bool,
 }
 
+/// How a task repeats. Completing a repeating task adds a fresh copy due on the next date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Recurrence {
+    /// Every day.
+    Daily,
+    /// Monday to Friday.
+    Weekdays,
+    /// Every 7 days.
+    Weekly,
+    /// Same day every month (the 31st falls back to the month's last day).
+    Monthly,
+    /// Same date every year (29 February falls back to the 28th in other years).
+    Yearly,
+    /// Every this many days.
+    EveryDays(NonZeroU16),
+}
+
+impl Recurrence {
+    /// The fixed choices offered in the UI, in menu order (custom day counts come after).
+    pub const PRESETS: [Self; 5] = [
+        Self::Daily,
+        Self::Weekdays,
+        Self::Weekly,
+        Self::Monthly,
+        Self::Yearly,
+    ];
+
+    /// Human readable label.
+    ///
+    /// # Returns
+    ///
+    /// A borrowed constant for the presets; only a custom day count allocates a string
+    /// (`Cow` holds either, like returning `str` or a new string in Python)
+    pub fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::Daily => Cow::Borrowed("Daily"),
+            Self::Weekdays => Cow::Borrowed("Weekdays"),
+            Self::Weekly => Cow::Borrowed("Weekly"),
+            Self::Monthly => Cow::Borrowed("Monthly"),
+            Self::Yearly => Cow::Borrowed("Yearly"),
+            Self::EveryDays(days) => Cow::Owned(format!("Every {days} days")),
+        }
+    }
+
+    /// The due date of the next occurrence: the first date in the series that comes after
+    /// both `anchor` and `today`, so finishing an overdue task never creates another overdue
+    /// one, and finishing early moves on by exactly one step.
+    ///
+    /// Monthly and yearly dates are counted from `anchor` rather than from the previous
+    /// occurrence, so a task due on the 31st returns to the 31st after a short month.
+    ///
+    /// # Arguments
+    ///
+    /// * `anchor` - The current due date (or today, for a task without one)
+    /// * `today` - Current local date
+    ///
+    /// # Returns
+    ///
+    /// The next date, or `None` past the last date jiff supports (year 9999)
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jiff::civil::date;
+    /// use tickforge::model::Recurrence;
+    ///
+    /// // A weekly task due on Monday 5 Jan 2026, finished late on Wednesday the 14th.
+    /// let next = Recurrence::Weekly.next_after(date(2026, 1, 5), date(2026, 1, 14));
+    /// assert_eq!(next, Some(date(2026, 1, 19)));
+    /// ```
+    pub fn next_after(self, anchor: Date, today: Date) -> Option<Date> {
+        let step_days = match self {
+            Self::Daily => 1,
+            Self::Weekly => 7,
+            Self::EveryDays(days) => i64::from(days.get()),
+            Self::Weekdays => return next_weekday(anchor.max(today)),
+            Self::Monthly => {
+                return first_step_after(anchor, today, |steps| Span::new().try_months(steps));
+            }
+            Self::Yearly => {
+                return first_step_after(anchor, today, |steps| Span::new().try_years(steps));
+            }
+        };
+        // Fixed-length steps: jump straight to the right one instead of counting up to it.
+        let behind = today.since(anchor).ok()?.get_days().max(0);
+        let steps = i64::from(behind) / step_days + 1;
+        anchor
+            .checked_add(Span::new().try_days(steps * step_days).ok()?)
+            .ok()
+    }
+}
+
+/// First Monday-to-Friday date strictly after `date`.
+fn next_weekday(date: Date) -> Option<Date> {
+    let mut next = date.tomorrow().ok()?;
+    while matches!(next.weekday(), Weekday::Saturday | Weekday::Sunday) {
+        next = next.tomorrow().ok()?;
+    }
+    Some(next)
+}
+
+/// First `anchor + n units` (n = 1, 2, ...) that is after `today`, for calendar units whose
+/// length varies (months, years).
+///
+/// # Arguments
+///
+/// * `anchor` - Start of the series
+/// * `today` - The result must be later than this
+/// * `units` - Builds the span for `n` units, e.g. `|n| Span::new().try_months(n)`
+fn first_step_after(
+    anchor: Date,
+    today: Date,
+    units: impl Fn(i64) -> Result<Span, jiff::Error>,
+) -> Option<Date> {
+    // `1..` is an endless range; it ends when a date is found or the calendar runs out.
+    (1..)
+        .map(|steps| units(steps).and_then(|span| anchor.checked_add(span)).ok())
+        .find(|next| next.is_none_or(|date| date > today))
+        .flatten()
+}
+
+/// A reminder at a local wall-clock time.
+///
+/// Stored as local time rather than an instant, so "9:00" stays 9:00 across daylight-saving
+/// changes and when travelling, like an alarm clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    /// When to remind, in local time.
+    pub at: DateTime,
+    /// Whether the notification has been shown.
+    #[serde(default)]
+    pub notified: bool,
+}
+
+impl Reminder {
+    /// A reminder at `at` that has not been shown yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - Local date and time to remind at
+    pub fn new(at: DateTime) -> Self {
+        Self {
+            at,
+            notified: false,
+        }
+    }
+}
+
 /// A single to-do item.
 ///
 /// Identity fields and the completion state are private so their invariants (a stable id and a
@@ -93,6 +244,12 @@ pub struct Task {
     /// Optional due date.
     #[serde(default)]
     pub due: Option<Date>,
+    /// How the task repeats, if it does (see [`TodoData::set_task_done`]).
+    #[serde(default)]
+    pub recurrence: Option<Recurrence>,
+    /// When to show a notification about this task, if ever.
+    #[serde(default)]
+    pub reminder: Option<Reminder>,
     /// Checklist of steps.
     #[serde(default)]
     pub steps: Vec<Step>,
@@ -405,6 +562,8 @@ pub struct Settings {
     pub zoom: f32,
     /// Sort order of each smart view.
     pub view_sorts: SmartViewSorts,
+    /// Closing the window hides it to the tray (when there is one) so reminders keep working.
+    pub close_to_tray: bool,
     /// The single, global sort order of format 1 files: read once for migration, never written.
     #[serde(rename = "sort", skip_serializing)]
     legacy_sort: Option<SortOrder>,
@@ -416,6 +575,7 @@ impl Default for Settings {
             theme: ThemeChoice::default(),
             zoom: 1.0,
             view_sorts: SmartViewSorts::default(),
+            close_to_tray: true,
             legacy_sort: None,
         }
     }
@@ -848,6 +1008,8 @@ impl TodoData {
             important: false,
             my_day: None,
             due: None,
+            recurrence: None,
+            reminder: None,
             steps: Vec::new(),
         });
         // `push` cannot leave the vector empty, so `last_mut` always succeeds.
@@ -873,6 +1035,116 @@ impl TodoData {
     pub fn remove_task(&mut self, id: TaskId) -> Result<Task, ModelError> {
         let index = self.task_index(id).ok_or(ModelError::TaskNotFound(id))?;
         Ok(self.tasks.remove(index))
+    }
+
+    /// Complete or reopen a task. Completing a repeating task adds its next occurrence.
+    ///
+    /// The next occurrence copies the title, notes, importance, list and steps (all
+    /// unticked), is due on [`Recurrence::next_after`] the old due date, and takes over the
+    /// recurrence. The finished task stops repeating, so reopening and completing it again
+    /// never adds a second copy.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Task to change
+    /// * `done` - The new completion state
+    /// * `now` - Completion time (and creation time of the next occurrence)
+    /// * `today` - Current local date, so the next occurrence is never already overdue
+    ///
+    /// # Returns
+    ///
+    /// The id of the next occurrence, if one was added. It is appended, so the indices of
+    /// existing tasks stay valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::TaskNotFound`] if `id` does not exist.
+    pub fn set_task_done(
+        &mut self,
+        id: TaskId,
+        done: bool,
+        now: Timestamp,
+        today: Date,
+    ) -> Result<Option<TaskId>, ModelError> {
+        let index = self.task_index(id).ok_or(ModelError::TaskNotFound(id))?;
+        let task = &mut self.tasks[index];
+        let finishing = done && !task.is_done();
+        task.set_done(done, now);
+        let Some(recurrence) = task.recurrence.filter(|_| finishing) else {
+            return Ok(None);
+        };
+        task.recurrence = None;
+        let anchor = task.due.unwrap_or(today);
+        let Some(next_due) = recurrence.next_after(anchor, today) else {
+            // Past year 9999 the series simply ends.
+            return Ok(None);
+        };
+        let template = task.clone();
+        // The reminder moves by as many days as the due date, keeping its time of day.
+        let next_reminder = template.reminder.and_then(|reminder| {
+            let days = next_due.since(anchor).ok()?;
+            reminder.at.checked_add(days).ok().map(Reminder::new)
+        });
+
+        let next = self.add_task(template.list_id, &template.title, now)?;
+        next.notes = template.notes;
+        next.important = template.important;
+        next.due = Some(next_due);
+        next.recurrence = Some(recurrence);
+        next.reminder = next_reminder;
+        next.steps = template
+            .steps
+            .into_iter()
+            .map(|step| Step {
+                done: false,
+                ..step
+            })
+            .collect();
+        Ok(Some(next.id))
+    }
+
+    /// Earliest reminder of an open task that has not been shown yet.
+    ///
+    /// # Returns
+    ///
+    /// Its local time, or `None` if no reminder is waiting
+    pub fn next_reminder(&self) -> Option<DateTime> {
+        self.tasks
+            .iter()
+            .filter(|task| !task.is_done())
+            .filter_map(|task| task.reminder.filter(|reminder| !reminder.notified))
+            .map(|reminder| reminder.at)
+            .min()
+    }
+
+    /// Mark every waiting reminder that is due at `now` as shown.
+    ///
+    /// Reminders missed while the app was not running are due too, so each is shown once
+    /// at the next start.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - Current local date and time
+    ///
+    /// # Returns
+    ///
+    /// Indices into [`Self::tasks`] of the tasks to notify about (empty, without allocating,
+    /// when none are due)
+    pub fn take_due_reminders(&mut self, now: DateTime) -> Vec<usize> {
+        let mut due = Vec::new();
+        for (index, task) in self.tasks.iter_mut().enumerate() {
+            if task.is_done() {
+                continue;
+            }
+            if let Some(reminder) = &mut task.reminder
+                && !reminder.notified
+                && reminder.at <= now
+            {
+                reminder.notified = true;
+                due.push(index);
+            }
+        }
+        due
     }
 
     /// Put back a task returned by [`Self::remove_task`], for undo.
@@ -1049,6 +1321,8 @@ impl TodoData {
             }
             self.settings.view_sorts = SmartViewSorts::uniform(sort);
         }
+        // Format 3 only added the optional `recurrence` and `reminder` fields, so 2 -> 3
+        // converts nothing; the bump just stops older releases from re-saving and dropping them.
         self.settings.legacy_sort = None;
         self.format_version = FORMAT_VERSION;
     }
@@ -1372,6 +1646,210 @@ mod tests {
 
         data.collect_view(View::All, "", today, SortOrder::DueDate, &mut out);
         assert_eq!(titles(&data, &out.primary), ["cherry", "Apple", "banana"]);
+    }
+
+    #[test]
+    fn next_after_fixed_steps() {
+        let monday = date("2026-01-05");
+        let every_three = Recurrence::EveryDays(NonZeroU16::new(3).expect("non-zero"));
+
+        // Finished early: exactly one step on.
+        assert_eq!(
+            Recurrence::Daily.next_after(monday, date("2026-01-01")),
+            Some(date("2026-01-06"))
+        );
+        // Finished on the day.
+        assert_eq!(
+            Recurrence::Weekly.next_after(monday, monday),
+            Some(date("2026-01-12"))
+        );
+        // Finished late: the first date in the series after today, keeping the weekday.
+        assert_eq!(
+            Recurrence::Weekly.next_after(monday, date("2026-01-14")),
+            Some(date("2026-01-19"))
+        );
+        assert_eq!(
+            Recurrence::Daily.next_after(monday, date("2026-01-20")),
+            Some(date("2026-01-21"))
+        );
+        assert_eq!(
+            every_three.next_after(monday, date("2026-01-09")),
+            Some(date("2026-01-11"))
+        );
+    }
+
+    #[test]
+    fn next_after_weekdays_skips_weekend() {
+        let friday = date("2026-01-09");
+
+        assert_eq!(
+            Recurrence::Weekdays.next_after(friday, friday),
+            Some(date("2026-01-12"))
+        );
+        assert_eq!(
+            Recurrence::Weekdays.next_after(friday, date("2026-01-10")),
+            Some(date("2026-01-12"))
+        );
+    }
+
+    #[test]
+    fn next_after_calendar_units_keep_the_day() {
+        let end_of_january = date("2026-01-31");
+        let leap_day = date("2028-02-29");
+
+        assert_eq!(
+            Recurrence::Monthly.next_after(end_of_january, end_of_january),
+            Some(date("2026-02-28"))
+        );
+        // Counted from the anchor, so the 31st comes back after a short month.
+        assert_eq!(
+            Recurrence::Monthly.next_after(end_of_january, date("2026-03-01")),
+            Some(date("2026-03-31"))
+        );
+        assert_eq!(
+            Recurrence::Yearly.next_after(leap_day, leap_day),
+            Some(date("2029-02-28"))
+        );
+        assert_eq!(
+            Recurrence::Yearly.next_after(leap_day, date("2031-06-01")),
+            Some(date("2032-02-29"))
+        );
+    }
+
+    #[test]
+    fn next_after_ends_at_the_calendar_limit() {
+        let last_day = date("9999-12-31");
+
+        assert_eq!(Recurrence::Daily.next_after(last_day, last_day), None);
+        assert_eq!(Recurrence::Monthly.next_after(last_day, last_day), None);
+        assert_eq!(Recurrence::Weekdays.next_after(last_day, last_day), None);
+    }
+
+    #[test]
+    fn completing_a_repeating_task_adds_the_next_one() {
+        let (mut data, work) = sample();
+        let today = date("2026-01-06");
+        let now = Timestamp::from_second(100).expect("valid timestamp");
+        let task = &mut data.tasks_mut()[1];
+        let id = task.id();
+        task.recurrence = Some(Recurrence::Weekly);
+        task.notes = "bring bags".to_owned();
+        task.steps = vec![Step {
+            title: "list".to_owned(),
+            done: true,
+        }];
+
+        let next_id = data
+            .set_task_done(id, true, now, today)
+            .expect("task exists")
+            .expect("repeats");
+
+        let finished = &data.tasks()[data.task_index(id).expect("still there")];
+        assert!(finished.is_done());
+        assert_eq!(finished.recurrence, None);
+        let next = &data.tasks()[data.task_index(next_id).expect("added")];
+        assert_eq!(next.title, "Apple");
+        assert_eq!(next.list_id(), work);
+        assert_eq!(next.notes, "bring bags");
+        assert!(next.important && !next.is_done());
+        assert_eq!(next.due, Some(date("2026-01-12")));
+        assert_eq!(next.recurrence, Some(Recurrence::Weekly));
+        assert!(next.steps.iter().all(|step| !step.done));
+    }
+
+    #[test]
+    fn reopening_and_completing_again_adds_no_second_copy() {
+        let (mut data, _) = sample();
+        let today = date("2026-01-06");
+        let id = data.tasks()[0].id();
+        data.tasks_mut()[0].recurrence = Some(Recurrence::Daily);
+        let now = Timestamp::UNIX_EPOCH;
+
+        let first = data.set_task_done(id, true, now, today);
+        let reopened = data.set_task_done(id, false, now, today);
+        let again = data.set_task_done(id, true, now, today);
+
+        assert!(matches!(first, Ok(Some(_))));
+        assert_eq!(reopened, Ok(None));
+        assert_eq!(again, Ok(None));
+        assert_eq!(data.tasks().len(), 5);
+        assert_eq!(
+            data.set_task_done(TaskId(999), true, now, today),
+            Err(ModelError::TaskNotFound(TaskId(999)))
+        );
+    }
+
+    #[test]
+    fn repeating_task_without_due_date_counts_from_today() {
+        let mut data = TodoData::default();
+        let inbox = data.inbox();
+        let task = data
+            .add_task(inbox, "Water plants", Timestamp::UNIX_EPOCH)
+            .expect("inbox exists");
+        task.recurrence = Some(Recurrence::Daily);
+        let id = task.id();
+
+        let next = data
+            .set_task_done(id, true, Timestamp::UNIX_EPOCH, date("2026-03-10"))
+            .expect("task exists")
+            .expect("repeats");
+
+        let next = &data.tasks()[data.task_index(next).expect("added")];
+        assert_eq!(next.due, Some(date("2026-03-11")));
+    }
+
+    fn date_time(text: &str) -> DateTime {
+        text.parse().expect("valid test date and time")
+    }
+
+    #[test]
+    fn due_reminders_fire_once_for_open_tasks_only() {
+        let (mut data, _) = sample();
+        let tasks = data.tasks_mut();
+        tasks[0].reminder = Some(Reminder::new(date_time("2026-01-03T09:00")));
+        tasks[1].reminder = Some(Reminder::new(date_time("2026-01-03T18:00")));
+        tasks[3].reminder = Some(Reminder::new(date_time("2026-01-01T09:00")));
+
+        assert_eq!(data.next_reminder(), Some(date_time("2026-01-03T09:00")));
+        let early = data.take_due_reminders(date_time("2026-01-03T08:59"));
+        let first = data.take_due_reminders(date_time("2026-01-03T12:00"));
+        let again = data.take_due_reminders(date_time("2026-01-03T12:00"));
+
+        assert!(early.is_empty());
+        assert_eq!(first, [0], "the done task's reminder is skipped");
+        assert!(again.is_empty());
+        assert_eq!(data.next_reminder(), Some(date_time("2026-01-03T18:00")));
+    }
+
+    #[test]
+    fn repeating_task_reminder_moves_with_the_due_date() {
+        let (mut data, _) = sample();
+        let task = &mut data.tasks_mut()[1];
+        let id = task.id();
+        task.recurrence = Some(Recurrence::Weekly);
+        task.reminder = Some(Reminder {
+            at: date_time("2026-01-05T08:30"),
+            notified: true,
+        });
+
+        let next = data
+            .set_task_done(id, true, Timestamp::UNIX_EPOCH, date("2026-01-05"))
+            .expect("task exists")
+            .expect("repeats");
+
+        let next = &data.tasks()[data.task_index(next).expect("added")];
+        assert_eq!(
+            next.reminder,
+            Some(Reminder::new(date_time("2026-01-12T08:30")))
+        );
+    }
+
+    #[test]
+    fn recurrence_labels() {
+        let custom = Recurrence::EveryDays(NonZeroU16::new(10).expect("non-zero"));
+
+        assert_eq!(custom.label(), "Every 10 days");
+        assert!(matches!(Recurrence::Daily.label(), Cow::Borrowed("Daily")));
     }
 
     #[test]

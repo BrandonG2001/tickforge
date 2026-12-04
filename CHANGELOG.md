@@ -16,8 +16,25 @@ All notable changes to this project are documented here. The format follows
 - Linux desktop integration: the Linux release archive includes `tickforge.desktop`, the icon,
   and an `install.sh` that adds Tickforge to the application menu for the current user.
 
+- Repeating tasks: daily, weekdays, weekly, monthly, yearly, or every N days. Completing one adds
+  the next occurrence (steps unticked), due on the first date in the series after today, so an
+  overdue task never comes back already overdue. Monthly tasks on the 31st return to the 31st
+  after a short month.
+- Reminders: give a task a date and time to get a desktop notification (D-Bus on Linux, a toast
+  on Windows) and a banner in the app. Reminders missed while the app was closed are shown at the
+  next start. A repeating task's reminder moves along with its due date.
+- Tray icon: closing the window hides Tickforge to the tray so reminders keep firing; the tray
+  menu has "Open Tickforge" and "Quit". A "Keep running in tray" checkbox turns this off. On
+  Linux the tray talks D-Bus directly, so it needs no GTK or appindicator libraries.
+
+### Fixed
+
+- The due-date button no longer shows an empty box where its calendar icon should be.
+
 ### Changed
 
+- Data format 3 adds repeats and reminders, so files saved by this release are refused by
+  earlier ones instead of losing them.
 - Data format 2. Files from 0.2.0 and earlier upgrade automatically on first load: every list and
   smart list takes the old global sort (Planned stays by due date), and manual order starts as
   newest first, so nothing looks different until you drag a task. Once saved, the file can no

@@ -46,6 +46,10 @@ jobs:
             7z a "$name.zip" "$name" > /dev/null
           else
             cp target/release/tickforge "$name/"
+            # Menu entry, icon and the script that installs them for the current user.
+            cp assets/tickforge.desktop "$name/"
+            cp assets/icon.png "$name/tickforge.png"
+            install -m 755 assets/install-linux.sh "$name/install.sh"
             # tar keeps the executable bit, which a zip made here would lose.
             tar -czf "$name.tar.gz" "$name"
           fi

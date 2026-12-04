@@ -13,7 +13,10 @@ use thiserror::Error;
 use crate::theme::ThemeChoice;
 
 /// Current on-disk format version, stored so future releases can migrate old files.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// * 1 - first release
+/// * 2 - manual task order (`Task::position`) and a sort order per list and smart view
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Name given to the built-in list that cannot be deleted.
 const INBOX_NAME: &str = "Tasks";
@@ -41,9 +44,15 @@ pub enum ModelError {
     /// The referenced task does not exist.
     #[error("task {0:?} does not exist")]
     TaskNotFound(TaskId),
+    /// A task with this id is already present (it was restored twice).
+    #[error("task {0:?} already exists")]
+    TaskExists(TaskId),
     /// The built-in "Tasks" list cannot be removed.
     #[error("the default list cannot be deleted")]
     InboxNotDeletable,
+    /// A reorder referred to a row or task that is not there (the view was out of date).
+    #[error("cannot move a task to or from a row that does not exist")]
+    MoveOutOfRange,
 }
 
 /// A sub-item of a task (Microsoft To Do calls these "steps").
@@ -65,6 +74,10 @@ pub struct Task {
     list_id: ListId,
     created_at: Timestamp,
     completed_at: Option<Timestamp>,
+    /// Manual-order key: higher shows first. Unique across all tasks, so one order works in
+    /// every list and smart view.
+    #[serde(default)]
+    position: u64,
     /// Text shown in the task list.
     pub title: String,
     /// Free-form notes.
@@ -99,6 +112,11 @@ impl Task {
     /// When the task was created.
     pub fn created_at(&self) -> Timestamp {
         self.created_at
+    }
+
+    /// Manual-order key; tasks with a higher position show first in [`SortOrder::Manual`].
+    pub fn position(&self) -> u64 {
+        self.position
     }
 
     /// When the task was completed, or `None` while it is still open.
@@ -174,6 +192,9 @@ pub struct TaskList {
     id: ListId,
     /// Display name of the list.
     pub name: String,
+    /// How this list's tasks are ordered (read and changed through [`TodoData::sort_for`]).
+    #[serde(default)]
+    sort: SortOrder,
 }
 
 impl TaskList {
@@ -186,8 +207,10 @@ impl TaskList {
 /// How tasks are ordered inside a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SortOrder {
-    /// Newest first.
+    /// The user's own order, set by dragging tasks. New tasks go on top.
     #[default]
+    Manual,
+    /// Newest first.
     Created,
     /// Earliest due date first; tasks without a due date last.
     DueDate,
@@ -199,7 +222,8 @@ pub enum SortOrder {
 
 impl SortOrder {
     /// All variants, in the order shown in the UI.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::Manual,
         Self::Created,
         Self::DueDate,
         Self::Importance,
@@ -209,6 +233,7 @@ impl SortOrder {
     /// Human readable label.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Manual => "Manual (drag)",
             Self::Created => "Creation date",
             Self::DueDate => "Due date",
             Self::Importance => "Importance",
@@ -226,6 +251,12 @@ impl SortOrder {
         // Tuples compare element by element (like Python), and `Reverse` flips one element's
         // order, so `Reverse(id)` puts the newest (highest id) first on ties.
         match self {
+            Self::Manual => {
+                indices.sort_unstable_by_key(|&index| {
+                    let task = &tasks[index];
+                    (Reverse(task.position), Reverse(task.id))
+                });
+            }
             Self::Created => {}
             // `Option` orders `None` first, so sort on "is none" first to push undated last.
             Self::DueDate => indices.sort_unstable_by_key(|&index| {
@@ -311,6 +342,59 @@ fn key_prefix(key: &[u8]) -> u64 {
     u64::from_be_bytes(prefix)
 }
 
+/// Sort order of each smart view (user lists keep theirs on [`TaskList`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartViewSorts {
+    /// My Day.
+    pub my_day: SortOrder,
+    /// Important.
+    pub important: SortOrder,
+    /// Planned.
+    pub planned: SortOrder,
+    /// All.
+    pub all: SortOrder,
+    /// Completed.
+    pub completed: SortOrder,
+}
+
+impl SmartViewSorts {
+    /// The same order for every smart view except Planned, which stays by due date.
+    fn uniform(sort: SortOrder) -> Self {
+        Self {
+            my_day: sort,
+            important: sort,
+            planned: SortOrder::DueDate,
+            all: sort,
+            completed: sort,
+        }
+    }
+
+    /// The order of a smart view, or `None` for a user list.
+    fn get(mut self, view: View) -> Option<SortOrder> {
+        // `self` is a copy here (the type is `Copy`), so borrowing it mutably changes nothing.
+        self.slot_mut(view).copied()
+    }
+
+    /// The slot for a smart view, or `None` for a user list.
+    fn slot_mut(&mut self, view: View) -> Option<&mut SortOrder> {
+        match view {
+            View::MyDay => Some(&mut self.my_day),
+            View::Important => Some(&mut self.important),
+            View::Planned => Some(&mut self.planned),
+            View::All => Some(&mut self.all),
+            View::Completed => Some(&mut self.completed),
+            View::List(_) => None,
+        }
+    }
+}
+
+impl Default for SmartViewSorts {
+    fn default() -> Self {
+        Self::uniform(SortOrder::default())
+    }
+}
+
 /// Persisted user preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -319,8 +403,11 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// UI zoom factor (1.0 = 100%).
     pub zoom: f32,
-    /// Task ordering.
-    pub sort: SortOrder,
+    /// Sort order of each smart view.
+    pub view_sorts: SmartViewSorts,
+    /// The single, global sort order of format 1 files: read once for migration, never written.
+    #[serde(rename = "sort", skip_serializing)]
+    legacy_sort: Option<SortOrder>,
 }
 
 impl Default for Settings {
@@ -328,7 +415,8 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::default(),
             zoom: 1.0,
-            sort: SortOrder::default(),
+            view_sorts: SmartViewSorts::default(),
+            legacy_sort: None,
         }
     }
 }
@@ -458,6 +546,7 @@ impl Default for TodoData {
             lists: vec![TaskList {
                 id: inbox,
                 name: INBOX_NAME.to_owned(),
+                sort: SortOrder::default(),
             }],
             tasks: Vec::new(),
             settings: Settings::default(),
@@ -559,8 +648,116 @@ impl TodoData {
         self.lists.push(TaskList {
             id,
             name: name.to_owned(),
+            sort: SortOrder::default(),
         });
         id
+    }
+
+    /// Sort order used by a view.
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - Smart view or user list
+    ///
+    /// # Returns
+    ///
+    /// The view's order; the default order for a list that does not exist
+    pub fn sort_for(&self, view: View) -> SortOrder {
+        match view {
+            View::List(id) => self
+                .list_index(id)
+                .map_or_else(SortOrder::default, |index| self.lists[index].sort),
+            View::MyDay | View::Important | View::Planned | View::All | View::Completed => {
+                self.settings.view_sorts.get(view).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Change the sort order of one view.
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - Smart view or user list
+    /// * `sort` - New order
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ListNotFound`] if `view` is a list that does not exist.
+    pub fn set_sort(&mut self, view: View, sort: SortOrder) -> Result<(), ModelError> {
+        let slot = match view {
+            View::List(id) => {
+                let index = self.list_index(id).ok_or(ModelError::ListNotFound(id))?;
+                &mut self.lists[index].sort
+            }
+            View::MyDay | View::Important | View::Planned | View::All | View::Completed => self
+                .settings
+                .view_sorts
+                .slot_mut(view)
+                .expect("every smart view has a sort slot"),
+        };
+        *slot = sort;
+        Ok(())
+    }
+
+    /// Drag-and-drop in manual order: move the task shown at row `from` to row `to`.
+    ///
+    /// Only the tasks in rows `from..=to` change position: they swap their existing
+    /// position keys among themselves, so keys never run out and tasks outside this view keep
+    /// their place relative to each other.
+    ///
+    /// # Arguments
+    ///
+    /// * `shown` - Indices into [`Self::tasks`] in the order the rows are shown (top first)
+    /// * `from` - Row of the dragged task
+    /// * `to` - Row it was dropped on; it takes that row's place
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::MoveOutOfRange`] if a row or task index does not exist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use jiff::Timestamp;
+    /// use tickforge::model::TodoData;
+    ///
+    /// let mut data = TodoData::default();
+    /// let inbox = data.inbox();
+    /// for title in ["a", "b", "c"] {
+    ///     data.add_task(inbox, title, Timestamp::UNIX_EPOCH)?;
+    /// }
+    /// // Manual order is newest first: c, b, a (indices 2, 1, 0). Drag "c" to the bottom.
+    /// data.move_shown_task(&[2, 1, 0], 0, 2)?;
+    /// let top = data.tasks().iter().max_by_key(|task| task.position()).map(|task| &task.title);
+    /// assert_eq!(top.map(String::as_str), Some("b"));
+    /// # Ok::<(), tickforge::model::ModelError>(())
+    /// ```
+    pub fn move_shown_task(
+        &mut self,
+        shown: &[usize],
+        from: usize,
+        to: usize,
+    ) -> Result<(), ModelError> {
+        let rows = shown
+            .get(from.min(to)..=from.max(to))
+            .ok_or(ModelError::MoveOutOfRange)?;
+        let mut new_order = rows.to_vec();
+        // Lift the dragged row out and put it back at the other end of the range.
+        if from < to {
+            new_order.rotate_left(1);
+        } else {
+            new_order.rotate_right(1);
+        }
+        let mut positions = rows
+            .iter()
+            .map(|&index| self.tasks.get(index).map(|task| task.position))
+            .collect::<Option<Vec<u64>>>()
+            .ok_or(ModelError::MoveOutOfRange)?;
+        positions.sort_unstable_by_key(|&position| Reverse(position));
+        for (index, position) in new_order.into_iter().zip(positions) {
+            self.tasks[index].position = position;
+        }
+        Ok(())
     }
 
     /// Rename a list.
@@ -643,6 +840,9 @@ impl TodoData {
             list_id,
             created_at: now,
             completed_at: None,
+            // Ids only grow and positions are only ever swapped between tasks, so a new id is
+            // above every position in use: the new task goes on top of the manual order.
+            position: id.0,
             title: title.to_owned(),
             notes: String::new(),
             important: false,
@@ -675,6 +875,33 @@ impl TodoData {
         Ok(self.tasks.remove(index))
     }
 
+    /// Put back a task returned by [`Self::remove_task`], for undo.
+    ///
+    /// The task keeps its id and is inserted at its sorted position, so the sorted-by-id
+    /// invariant holds and it reappears exactly where it was.
+    ///
+    /// # Arguments
+    ///
+    /// * `task` - The removed task (ownership moves back into the data)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ListNotFound`] if its list was deleted in the meantime and
+    /// [`ModelError::TaskExists`] if a task with its id is already present.
+    pub fn restore_task(&mut self, task: Task) -> Result<(), ModelError> {
+        if self.list_index(task.list_id).is_none() {
+            return Err(ModelError::ListNotFound(task.list_id));
+        }
+        // `Err(position)` is where the id would go to keep the vector sorted.
+        match self.tasks.binary_search_by_key(&task.id, Task::id) {
+            Ok(_) => Err(ModelError::TaskExists(task.id)),
+            Err(position) => {
+                self.tasks.insert(position, task);
+                Ok(())
+            }
+        }
+    }
+
     /// Move a task to another list.
     ///
     /// # Arguments
@@ -704,7 +931,7 @@ impl TodoData {
     /// * `view` - Which view to build
     /// * `query_lower` - Lowercased search text; when non-empty, searches every task instead
     /// * `today` - Current local date (for My Day)
-    /// * `sort` - Ordering to apply (Planned always sorts by due date)
+    /// * `sort` - Ordering to apply, normally [`Self::sort_for`] the view
     /// * `out` - Destination, cleared first
     pub fn collect_view(
         &self,
@@ -738,11 +965,6 @@ impl TodoData {
             }
         }
 
-        let sort = if view == View::Planned && !searching {
-            SortOrder::DueDate
-        } else {
-            sort
-        };
         sort.sort_indices(&self.tasks, &mut out.primary);
         sort.sort_indices(&self.tasks, &mut out.completed);
     }
@@ -777,10 +999,11 @@ impl TodoData {
         }
     }
 
-    /// Repair data loaded from disk: restore sorting, make sure the inbox exists, move orphaned
-    /// tasks into it, and ensure future ids cannot collide with existing ones.
+    /// Repair data loaded from disk: upgrade older formats, restore sorting, make sure the
+    /// inbox exists, move orphaned tasks into it, and ensure future ids cannot collide with
+    /// existing ones.
     pub(crate) fn normalize(&mut self) {
-        self.format_version = FORMAT_VERSION;
+        self.migrate();
         self.lists.sort_unstable_by_key(TaskList::id);
         self.lists.dedup_by_key(|list| list.id);
         self.tasks.sort_unstable_by_key(Task::id);
@@ -810,6 +1033,24 @@ impl TodoData {
                 task.list_id = inbox;
             }
         }
+    }
+
+    /// Upgrade data written in an older format to [`FORMAT_VERSION`], step by step.
+    fn migrate(&mut self) {
+        if self.format_version < 2 {
+            // Manual order starts as newest first, so nothing moves until the user drags.
+            for task in &mut self.tasks {
+                task.position = task.id.0;
+            }
+            // The one global sort becomes every view's own sort (Planned always used due date).
+            let sort = self.settings.legacy_sort.unwrap_or(SortOrder::Created);
+            for list in &mut self.lists {
+                list.sort = sort;
+            }
+            self.settings.view_sorts = SmartViewSorts::uniform(sort);
+        }
+        self.settings.legacy_sort = None;
+        self.format_version = FORMAT_VERSION;
     }
 
     fn allocate_id(&mut self) -> u64 {
@@ -991,6 +1232,38 @@ mod tests {
     }
 
     #[test]
+    fn restore_task_puts_it_back_in_place() {
+        let (mut data, _) = sample();
+        let before = data.clone();
+        let id = data.tasks()[1].id();
+        let removed = data.remove_task(id).expect("task exists");
+
+        data.restore_task(removed.clone())
+            .expect("restore succeeds");
+
+        assert_eq!(data, before);
+        assert_eq!(data.restore_task(removed), Err(ModelError::TaskExists(id)));
+    }
+
+    #[test]
+    fn restore_task_into_deleted_list_fails() {
+        let mut data = TodoData::default();
+        let list = data.add_list("Errands");
+        let id = data
+            .add_task(list, "Post office", Timestamp::UNIX_EPOCH)
+            .expect("list exists")
+            .id();
+        let removed = data.remove_task(id).expect("task exists");
+        data.remove_list(list).expect("list exists");
+
+        assert_eq!(
+            data.restore_task(removed),
+            Err(ModelError::ListNotFound(list))
+        );
+        assert!(data.tasks().is_empty());
+    }
+
+    #[test]
     fn list_view_splits_open_and_completed_newest_first() {
         let (data, _) = sample();
         let mut out = ViewTasks::default();
@@ -1016,7 +1289,7 @@ mod tests {
             View::Planned,
             "",
             date("2026-01-03"),
-            SortOrder::Alphabetical,
+            data.sort_for(View::Planned),
             &mut out,
         );
 
@@ -1099,6 +1372,140 @@ mod tests {
 
         data.collect_view(View::All, "", today, SortOrder::DueDate, &mut out);
         assert_eq!(titles(&data, &out.primary), ["cherry", "Apple", "banana"]);
+    }
+
+    #[test]
+    fn manual_order_starts_newest_first() {
+        let (data, _) = sample();
+        let mut manual = ViewTasks::default();
+        let mut created = ViewTasks::default();
+        let today = date("2026-01-03");
+
+        data.collect_view(View::All, "", today, SortOrder::Manual, &mut manual);
+        data.collect_view(View::All, "", today, SortOrder::Created, &mut created);
+
+        assert_eq!(manual, created);
+    }
+
+    /// Titles of the open tasks in `view`, in manual order, plus their indices.
+    fn manual_rows(data: &TodoData, view: View) -> (Vec<String>, Vec<usize>) {
+        let mut out = ViewTasks::default();
+        data.collect_view(view, "", date("2026-01-03"), SortOrder::Manual, &mut out);
+        (titles(data, &out.primary), out.primary)
+    }
+
+    #[test]
+    fn move_shown_task_down_and_up() {
+        let (mut data, _) = sample();
+        let (before, rows) = manual_rows(&data, View::All);
+        assert_eq!(before, ["cherry", "Apple", "banana"]);
+
+        data.move_shown_task(&rows, 0, 2).expect("rows exist");
+        let (after_down, rows) = manual_rows(&data, View::All);
+        data.move_shown_task(&rows, 2, 0).expect("rows exist");
+
+        assert_eq!(after_down, ["Apple", "banana", "cherry"]);
+        assert_eq!(manual_rows(&data, View::All).0, before);
+    }
+
+    #[test]
+    fn move_in_one_list_keeps_order_elsewhere() {
+        let (mut data, work) = sample();
+        let (_, rows) = manual_rows(&data, View::List(work));
+
+        data.move_shown_task(&rows, 0, 1).expect("rows exist");
+
+        assert_eq!(manual_rows(&data, View::List(work)).0, ["Apple", "cherry"]);
+        assert_eq!(
+            manual_rows(&data, View::All).0,
+            ["Apple", "cherry", "banana"]
+        );
+    }
+
+    #[test]
+    fn new_task_goes_on_top_after_reordering() {
+        let (mut data, _) = sample();
+        let (_, rows) = manual_rows(&data, View::All);
+        data.move_shown_task(&rows, 2, 0).expect("rows exist");
+
+        let inbox = data.inbox();
+        data.add_task(inbox, "fig", Timestamp::UNIX_EPOCH)
+            .expect("inbox exists");
+
+        assert_eq!(manual_rows(&data, View::All).0[0], "fig");
+    }
+
+    #[test]
+    fn move_shown_task_out_of_range_fails() {
+        let (mut data, _) = sample();
+        let before = data.clone();
+
+        assert_eq!(
+            data.move_shown_task(&[0, 1], 0, 2),
+            Err(ModelError::MoveOutOfRange)
+        );
+        assert_eq!(
+            data.move_shown_task(&[0, 99], 0, 1),
+            Err(ModelError::MoveOutOfRange)
+        );
+        assert_eq!(data, before);
+    }
+
+    #[test]
+    fn each_view_keeps_its_own_sort() {
+        let (mut data, work) = sample();
+
+        data.set_sort(View::List(work), SortOrder::Alphabetical)
+            .expect("list exists");
+        data.set_sort(View::MyDay, SortOrder::Importance)
+            .expect("smart views always exist");
+
+        assert_eq!(data.sort_for(View::List(work)), SortOrder::Alphabetical);
+        assert_eq!(data.sort_for(View::List(data.inbox())), SortOrder::Manual);
+        assert_eq!(data.sort_for(View::MyDay), SortOrder::Importance);
+        assert_eq!(data.sort_for(View::All), SortOrder::Manual);
+        assert_eq!(data.sort_for(View::Planned), SortOrder::DueDate);
+        assert_eq!(
+            data.set_sort(View::List(ListId(999)), SortOrder::Created),
+            Err(ModelError::ListNotFound(ListId(999)))
+        );
+    }
+
+    #[test]
+    fn format_1_file_is_migrated() {
+        let (data, work) = sample();
+        let mut json = serde_json::to_value(&data).expect("serialize");
+        json["format_version"] = 1.into();
+        json["settings"]["sort"] = "Alphabetical".into();
+        let settings = json["settings"].as_object_mut().expect("settings object");
+        settings.remove("view_sorts");
+        for item in json["lists"].as_array_mut().expect("lists array") {
+            item.as_object_mut().expect("list object").remove("sort");
+        }
+        for item in json["tasks"].as_array_mut().expect("tasks array") {
+            item.as_object_mut()
+                .expect("task object")
+                .remove("position");
+        }
+        let mut migrated: TodoData = serde_json::from_value(json).expect("format 1 parses");
+
+        migrated.normalize();
+
+        assert_eq!(migrated.format_version(), FORMAT_VERSION);
+        assert!(
+            migrated
+                .tasks()
+                .iter()
+                .all(|task| task.position() == task.id().0)
+        );
+        assert_eq!(migrated.sort_for(View::List(work)), SortOrder::Alphabetical);
+        assert_eq!(migrated.sort_for(View::All), SortOrder::Alphabetical);
+        assert_eq!(migrated.sort_for(View::Planned), SortOrder::DueDate);
+        let saved = serde_json::to_value(&migrated).expect("serialize");
+        assert!(
+            saved["settings"].get("sort").is_none(),
+            "old field is not written back"
+        );
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Central pane: header, "add a task" box, and the task rows.
 
+use std::cmp::Ordering;
+
 use eframe::egui::{
-    Align, CollapsingHeader, ComboBox, Frame, Key, Label, Layout, Margin, RichText, ScrollArea,
-    Sense, TextEdit, Ui, UiBuilder, vec2,
+    Align, CollapsingHeader, ComboBox, CursorIcon, Frame, Key, Label, Layout, Margin, Response,
+    RichText, ScrollArea, Sense, TextEdit, Ui, UiBuilder, vec2,
 };
 use jiff::Timestamp;
 
@@ -10,6 +12,50 @@ use super::TodoApp;
 use crate::model::{SortOrder, View};
 use crate::theme::ThemeChoice;
 use crate::widgets::{relative_date, star_toggle};
+
+/// Vertical space between task rows, in points.
+const ROW_GAP: f32 = 4.0;
+
+/// A finished drag: the task shown at row `from` was dropped on row `to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DraggedRow {
+    from: usize,
+    to: usize,
+}
+
+/// Handle drag and drop for one row: start a drag from it, show where a dragged row would
+/// land, and report a drop on it.
+///
+/// # Arguments
+///
+/// * `ui` - Where to paint the drop marker
+/// * `response` - The row's response
+/// * `row` - The row's position in the shown list
+///
+/// # Returns
+///
+/// The finished move if a dragged row was released on this one
+fn drag_and_drop(ui: &Ui, response: &Response, row: usize) -> Option<DraggedRow> {
+    // The payload is the dragged row's position; egui keeps it until the mouse is released.
+    response.dnd_set_drag_payload(row);
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
+    // `Arc<usize>` is returned; `*` reads the number out of it.
+    if let Some(from) = response.dnd_hover_payload::<usize>().map(|from| *from) {
+        // The dragged task takes this row's place, so mark the side it will end up on.
+        let rect = response.rect;
+        let y = match from.cmp(&row) {
+            Ordering::Greater => rect.top() - ROW_GAP / 2.0,
+            Ordering::Less => rect.bottom() + ROW_GAP / 2.0,
+            Ordering::Equal => return None,
+        };
+        ui.painter()
+            .hline(rect.x_range(), y, ui.visuals().selection.stroke);
+    }
+    let from = *response.dnd_release_payload::<usize>()?;
+    (from != row).then_some(DraggedRow { from, to: row })
+}
 
 /// Which section of the cached view a row comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +111,8 @@ impl TodoApp {
         }
 
         // Wrapping toolbar so the controls never force the pane wider than the window.
-        let settings = *self.data.settings();
-        let (mut theme, mut sort) = (settings.theme, settings.sort);
+        let (old_theme, old_sort) = (self.data.settings().theme, self.data.sort_for(self.view));
+        let (mut theme, mut sort) = (old_theme, old_sort);
         ui.horizontal_wrapped(|ui| {
             // `labelled_by` links each dropdown to its visible label for screen readers.
             let label = ui.label("Sort");
@@ -91,11 +137,15 @@ impl TodoApp {
                 .response
                 .labelled_by(label.id);
         });
-        if (theme, sort) != (settings.theme, settings.sort) {
-            let settings = self.data.settings_mut();
-            settings.theme = theme;
-            settings.sort = sort;
+        if theme != old_theme {
+            self.data.settings_mut().theme = theme;
             self.mark_dirty();
+        }
+        if sort != old_sort {
+            match self.data.set_sort(self.view, sort) {
+                Ok(()) => self.mark_dirty(),
+                Err(error) => self.notice = Some(error.to_string()),
+            }
         }
     }
 
@@ -144,19 +194,42 @@ impl TodoApp {
             Section::Primary => self.view_cache.tasks.primary.len(),
             Section::Completed => self.view_cache.tasks.completed.len(),
         };
+        // Open tasks can be dragged into place in manual order (not in search results, which
+        // mix tasks from every list).
+        let draggable = section == Section::Primary
+            && !self.is_searching()
+            && self.data.sort_for(self.view) == SortOrder::Manual;
+        let mut dropped = None;
         // Copy each index out before drawing so the cache is not borrowed while `self` is
         // mutated by the row.
-        for position in 0..count {
+        for row in 0..count {
             let index = match section {
-                Section::Primary => self.view_cache.tasks.primary[position],
-                Section::Completed => self.view_cache.tasks.completed[position],
+                Section::Primary => self.view_cache.tasks.primary[row],
+                Section::Completed => self.view_cache.tasks.completed[row],
             };
-            self.task_row(ui, index);
-            ui.add_space(4.0);
+            let response = self.task_row(ui, index, draggable);
+            ui.add_space(ROW_GAP);
+            if draggable {
+                dropped = dropped.or_else(|| drag_and_drop(ui, &response, row));
+            }
+        }
+        if let Some(DraggedRow { from, to }) = dropped {
+            match self
+                .data
+                .move_shown_task(&self.view_cache.tasks.primary, from, to)
+            {
+                Ok(()) => self.mark_changed(),
+                Err(error) => self.notice = Some(error.to_string()),
+            }
         }
     }
 
-    fn task_row(&mut self, ui: &mut Ui, index: usize) {
+    /// Draw one task row.
+    ///
+    /// # Returns
+    ///
+    /// The whole row's response, for drag and drop
+    fn task_row(&mut self, ui: &mut Ui, index: usize, draggable: bool) -> Response {
         let task = &self.data.tasks()[index];
         let id = task.id();
         let selected = self.selected == Some(id);
@@ -167,7 +240,12 @@ impl TodoApp {
 
         // A sensing scope makes the whole row clickable while the checkbox and star inside it
         // still receive their own clicks.
-        let row = ui.scope_builder(UiBuilder::new().id_salt(id).sense(Sense::click()), |ui| {
+        let sense = if draggable {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let row = ui.scope_builder(UiBuilder::new().id_salt(id).sense(sense), |ui| {
             let visuals = ui.visuals();
             let fill = if selected {
                 visuals.selection.bg_fill.gamma_multiply(0.45)
@@ -223,6 +301,7 @@ impl TodoApp {
         if changed {
             self.mark_changed();
         }
+        row.response
     }
 
     /// Small grey line under a task title: list, My Day, due date, steps, notes.

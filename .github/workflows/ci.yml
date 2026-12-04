@@ -30,6 +30,12 @@ jobs:
         run: >
           sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
           libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          desktop-file-utils shellcheck
+      - name: Check Linux desktop integration files
+        if: runner.os == 'Linux'
+        run: |
+          desktop-file-validate assets/tickforge.desktop
+          shellcheck assets/install-linux.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test

@@ -17,13 +17,16 @@ use eframe::egui::{self, Context, Key, Modifiers, Ui};
 use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
 
-use crate::model::{ListId, SortOrder, TaskId, TodoData, View, ViewCounts, ViewTasks};
+use crate::model::{ListId, SortOrder, Task, TaskId, TodoData, View, ViewCounts, ViewTasks};
 use crate::store::{Store, StoreError};
 use crate::theme::ThemeChoice;
 
 /// Wait this long after the first unsaved change before writing to disk, so bursts of edits
 /// (such as typing) become one write.
 const SAVE_DELAY: Duration = Duration::from_millis(750);
+
+/// How long a deleted task can be brought back with "Undo" or Ctrl+Z.
+const UNDO_WINDOW: Duration = Duration::from_secs(8);
 
 /// Allowed zoom range.
 const MIN_ZOOM: f32 = 0.5;
@@ -40,6 +43,13 @@ const DETAILS_MAX_SHARE: f32 = 0.4;
 enum Confirm {
     DeleteTask(TaskId),
     DeleteList(ListId),
+}
+
+/// A just-deleted task that can still be restored.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingUndo {
+    task: Task,
+    expires: Instant,
 }
 
 /// Text typed into the various "add" boxes but not yet submitted.
@@ -95,6 +105,7 @@ pub struct TodoApp {
     drafts: Drafts,
     renaming: Option<(ListId, String)>,
     confirm: Option<Confirm>,
+    undo: Option<PendingUndo>,
     focus_new_task: bool,
     focus_search: bool,
     applied_theme: Option<ThemeChoice>,
@@ -131,6 +142,7 @@ impl TodoApp {
             drafts: Drafts::default(),
             renaming: None,
             confirm: None,
+            undo: None,
             focus_new_task: false,
             focus_search: false,
             applied_theme: None,
@@ -213,6 +225,9 @@ impl TodoApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        // A focused text box has its own Ctrl+Z, so leave the key to it.
+        let undo_allowed = self.undo.is_some() && !ctx.egui_wants_keyboard_input();
+        let mut undo_requested = false;
         ctx.input_mut(|input| {
             if input.consume_key(Modifiers::COMMAND, Key::N) {
                 self.focus_new_task = true;
@@ -220,7 +235,49 @@ impl TodoApp {
             if input.consume_key(Modifiers::COMMAND, Key::F) {
                 self.focus_search = true;
             }
+            undo_requested = undo_allowed && input.consume_key(Modifiers::COMMAND, Key::Z);
         });
+        if undo_requested {
+            self.undo_delete();
+        }
+    }
+
+    /// Put the pending deleted task back and select it.
+    fn undo_delete(&mut self) {
+        let Some(pending) = self.undo.take() else {
+            return;
+        };
+        let id = pending.task.id();
+        match self.data.restore_task(pending.task) {
+            Ok(()) => {
+                self.select_task(id);
+                self.mark_changed();
+            }
+            Err(error) => self.notice = Some(format!("Could not undo: {error}")),
+        }
+    }
+
+    /// Bottom bar offering to undo the last delete until [`UNDO_WINDOW`] runs out.
+    fn undo_toast(&mut self, ui: &mut Ui) {
+        let Some(pending) = &self.undo else {
+            return;
+        };
+        let Some(remaining) = pending.expires.checked_duration_since(Instant::now()) else {
+            self.undo = None;
+            return;
+        };
+        // Wake up when the window closes so the bar disappears without user input.
+        ui.ctx().request_repaint_after(remaining);
+        let mut clicked = false;
+        egui::Panel::bottom("undo").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("Deleted \"{}\"", pending.task.title));
+                clicked = ui.button("Undo").on_hover_text("Ctrl+Z").clicked();
+            });
+        });
+        if clicked {
+            self.undo_delete();
+        }
     }
 
     /// Rebuild the cached view and counts only if something they depend on changed.
@@ -229,7 +286,7 @@ impl TodoApp {
             revision: self.revision,
             today: self.today,
             view: self.view,
-            sort: self.data.settings().sort,
+            sort: self.data.sort_for(self.view),
         };
         let cache = &mut self.view_cache;
         if cache.key != Some(key) || cache.query != self.search {
@@ -283,7 +340,7 @@ impl TodoApp {
                     .map_or("", |index| self.data.tasks()[index].title.as_str());
                 (
                     format!("Delete \"{name}\"?"),
-                    "This task will be permanently deleted.",
+                    "You can undo this for a few seconds afterwards.",
                 )
             }
             Confirm::DeleteList(id) => (
@@ -320,11 +377,22 @@ impl TodoApp {
     fn apply_confirmed(&mut self, confirm: Confirm) {
         self.confirm = None;
         let result = match confirm {
-            Confirm::DeleteTask(id) => self.data.remove_task(id).map(drop),
+            Confirm::DeleteTask(id) => self.data.remove_task(id).map(|task| {
+                // A newer delete replaces the older one: only the last delete is undoable.
+                self.undo = Some(PendingUndo {
+                    task,
+                    expires: Instant::now() + UNDO_WINDOW,
+                });
+            }),
             Confirm::DeleteList(id) => {
                 if self.view == View::List(id) {
                     self.view = View::List(self.data.inbox());
                 }
+                // The pending task's list is going away, so it can no longer be restored.
+                self.undo = self
+                    .undo
+                    .take()
+                    .filter(|pending| pending.task.list_id() != id);
                 self.data.remove_list(id)
             }
         };
@@ -365,6 +433,7 @@ impl eframe::App for TodoApp {
         let revision_before = self.revision;
 
         self.notice_banner(ui);
+        self.undo_toast(ui);
         // Cap side panels to a share of the window so the task list stays usable when zoomed.
         let width = ui.available_width();
         egui::Panel::left("sidebar")
@@ -462,6 +531,170 @@ mod tests {
             .type_text(title);
         harness.key_press(Key::Enter);
         harness.run();
+    }
+
+    /// A task row's title text (not its checkbox, which shares the accessible name).
+    fn task_label<'tree>(
+        harness: &'tree Harness<'_, TodoApp>,
+        // kittest's search closure must live as long as the returned node, and it holds `title`.
+        title: &'tree str,
+    ) -> egui_kittest::Node<'tree> {
+        harness.get_by(|node| {
+            // egui stores a plain label's text as its accessibility "value".
+            node.role() == egui::Role::Label && node.value().as_deref() == Some(title)
+        })
+    }
+
+    /// Click a task row to open its details.
+    fn open_task(harness: &mut Harness<'_, TodoApp>, title: &str) {
+        task_label(harness, title).click();
+        harness.run();
+    }
+
+    /// Drag the row titled `from` with the mouse and drop it on the row titled `to`.
+    fn drag_row(harness: &mut Harness<'_, TodoApp>, from: &str, to: &str) {
+        let start = task_label(harness, from).rect().center();
+        let end = task_label(harness, to).rect().center();
+        harness.hover_at(start);
+        harness.run();
+        harness.drag_at(start);
+        harness.run();
+        // Move in steps, like a real mouse, so egui sees the drag start and then travel.
+        for step in 1..=5 {
+            harness.hover_at(start.lerp(end, step as f32 / 5.0));
+            harness.run();
+        }
+        harness.drop_at(end);
+        harness.run();
+    }
+
+    /// Titles of the open tasks, top to bottom, as currently shown.
+    fn shown_titles(harness: &Harness<'_, TodoApp>) -> Vec<String> {
+        let app = harness.state();
+        app.view_cache
+            .tasks
+            .primary
+            .iter()
+            .map(|&index| app.data.tasks()[index].title.clone())
+            .collect()
+    }
+
+    /// Fresh app with "first", "second", "third" added (shown newest first).
+    fn app_with_three_tasks(dir: &tempfile::TempDir) -> Harness<'static, TodoApp> {
+        let mut harness = app_harness(dir);
+        harness.run();
+        for title in ["first", "second", "third"] {
+            add_task_via_ui(&mut harness, title);
+        }
+        harness
+    }
+
+    #[test]
+    fn dragging_a_row_reorders_tasks_in_manual_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_with_three_tasks(&dir);
+        assert_eq!(shown_titles(&harness), ["third", "second", "first"]);
+
+        drag_row(&mut harness, "third", "first");
+
+        assert_eq!(shown_titles(&harness), ["second", "first", "third"]);
+    }
+
+    #[test]
+    fn rows_do_not_drag_in_other_sort_orders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_with_three_tasks(&dir);
+        let inbox = View::List(harness.state().data.inbox());
+        harness
+            .state_mut()
+            .data
+            .set_sort(inbox, SortOrder::Created)
+            .expect("inbox exists");
+        harness.run();
+
+        drag_row(&mut harness, "third", "first");
+
+        assert_eq!(shown_titles(&harness), ["third", "second", "first"]);
+    }
+
+    /// Add a task, open it, and delete it through the confirmation dialog.
+    fn add_and_delete_task(harness: &mut Harness<'_, TodoApp>, title: &str) -> TaskId {
+        add_task_via_ui(harness, title);
+        open_task(harness, title);
+        let id = harness.state().data.tasks()[0].id();
+        harness.get_by_label("Delete task").click();
+        harness.run();
+        harness.get_by_label("Delete").click();
+        harness.run();
+        assert!(harness.state().data.tasks().is_empty());
+        id
+    }
+
+    #[test]
+    fn undo_button_restores_deleted_task() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        let id = add_and_delete_task(&mut harness, "Old chore");
+
+        harness.get_by_label("Undo").click();
+        harness.run();
+
+        let app = harness.state();
+        assert_eq!(app.data.task_index(id), Some(0));
+        assert_eq!(app.selected, Some(id));
+        assert!(app.undo.is_none());
+        assert!(harness.query_by_label("Undo").is_none());
+    }
+
+    #[test]
+    fn ctrl_z_restores_deleted_task() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        let id = add_and_delete_task(&mut harness, "Old chore");
+
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run();
+
+        assert_eq!(harness.state().data.task_index(id), Some(0));
+    }
+
+    #[test]
+    fn undo_offer_expires() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        add_and_delete_task(&mut harness, "Old chore");
+        assert!(harness.query_by_label("Undo").is_some());
+
+        if let Some(pending) = harness.state_mut().undo.as_mut() {
+            pending.expires = Instant::now();
+        }
+        harness.run();
+
+        assert!(harness.state().undo.is_none());
+        assert!(harness.query_by_label("Undo").is_none());
+        assert!(harness.state().data.tasks().is_empty());
+    }
+
+    #[test]
+    fn deleting_the_list_drops_the_undo_offer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_harness(&dir);
+        harness.run();
+        let list = harness.state_mut().data.add_list("Errands");
+        harness.state_mut().select_view(View::List(list));
+        harness.state_mut().mark_changed();
+        harness.run();
+        add_and_delete_task(&mut harness, "Post office");
+
+        harness
+            .state_mut()
+            .apply_confirmed(Confirm::DeleteList(list));
+        harness.run();
+
+        assert!(harness.state().undo.is_none());
     }
 
     #[test]
@@ -563,14 +796,7 @@ mod tests {
         harness.run();
         add_task_via_ui(&mut harness, "Old chore");
 
-        // Click the row's title text (not its checkbox, which shares the accessible name).
-        harness
-            .get_by(|node| {
-                // egui stores a plain label's text as its accessibility "value".
-                node.role() == egui::Role::Label && node.value().as_deref() == Some("Old chore")
-            })
-            .click();
-        harness.run();
+        open_task(&mut harness, "Old chore");
         assert!(
             !harness.state().data.tasks()[0].is_done(),
             "row click must not complete it"

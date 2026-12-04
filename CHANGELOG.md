@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Undo for deleting a task: an "Undo" bar appears for 8 seconds after a delete, and Ctrl+Z
+  (when no text box is focused) brings the task back with its steps and notes, in its old place.
+- Manual order: a new "Manual (drag)" sort, now the default for new lists, where tasks can be
+  dragged into your own order. New tasks go on top.
+- Each list and smart list keeps its own sort order instead of one global setting.
+- Linux desktop integration: the Linux release archive includes `tickforge.desktop`, the icon,
+  and an `install.sh` that adds Tickforge to the application menu for the current user.
+
+### Changed
+
+- Data format 2. Files from 0.2.0 and earlier upgrade automatically on first load: every list and
+  smart list takes the old global sort (Planned stays by due date), and manual order starts as
+  newest first, so nothing looks different until you drag a task. Once saved, the file can no
+  longer be opened by 0.2.0, which refuses it with an "update Tickforge" message.
+- The Planned list's sort can now be changed; it defaults to due date.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

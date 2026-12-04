@@ -57,6 +57,7 @@ fn bench_model(criterion: &mut Criterion) {
             "",
             SortOrder::Created,
         ),
+        ("collect_view/all_manual", View::All, "", SortOrder::Manual),
         (
             "collect_view/all_alphabetical",
             View::All,
@@ -67,7 +68,7 @@ fn bench_model(criterion: &mut Criterion) {
             "collect_view/planned",
             View::Planned,
             "",
-            SortOrder::Created,
+            SortOrder::DueDate,
         ),
         (
             "collect_view/list_importance",

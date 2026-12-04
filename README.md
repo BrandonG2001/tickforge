@@ -11,7 +11,7 @@ Runs on Windows x64 and Linux (x64 and ARM64).
 - **Smart lists**
   - **My Day** for today's focus. It resets every day.
   - **Important**: tasks you've starred.
-  - **Planned**: tasks with a due date, soonest first.
+  - **Planned**: tasks with a due date, soonest first by default.
   - **All**: every task.
   - **Completed**: finished tasks.
 - **Your own lists**: add, rename, and delete them. Right-click a list for options. The built-in
@@ -26,7 +26,9 @@ Runs on Windows x64 and Linux (x64 and ARM64).
 - When you add a task from a smart list, it gets that list's property. For example, a task added
   in My Day goes into My Day.
 - **Search** looks through task titles, notes, and steps in every list.
-- **Sort** by creation date, due date, importance, or title.
+- **Sort** each list and smart list on its own: manual, creation date, due date, importance, or
+  title. In **Manual** order (the default), drag tasks up and down to put them in your own order;
+  new tasks go on top.
 - **Themes**: Dark (the default), Light, Dark blue, and Gray.
 - **Zoom** with **Ctrl + mouse wheel**, or **Ctrl + Plus / Ctrl + Minus**. The app remembers your
   zoom level.
@@ -43,6 +45,7 @@ Runs on Windows x64 and Linux (x64 and ARM64).
 | ------------------------ | -------------------- |
 | Ctrl+N                   | Focus "Add a task"   |
 | Ctrl+F                   | Focus search         |
+| Ctrl+Z                   | Undo the last task delete (for 8 seconds) |
 | Enter                    | Add the task / step / list being typed |
 | Ctrl + wheel, Ctrl +/-   | Zoom in / out        |
 | Ctrl+0                   | Reset zoom           |
@@ -60,6 +63,13 @@ executable. In that mode, your data is stored next to the app, which is handy fo
 a synced folder.
 
 To back up your tasks, copy `todo.json`.
+
+## Adding Tickforge to the Linux application menu
+
+The Linux release archive runs as-is in portable mode. To add Tickforge, with its icon, to the
+GNOME or KDE application menu instead, run `./install.sh` from the unpacked folder. It installs
+for your user only (no root): the app goes to `~/.local/bin` and keeps its data in
+`~/.local/share/tickforge`. `./install.sh --uninstall` removes it again and keeps your tasks.
 
 ## Building
 
@@ -88,6 +98,7 @@ frame doesn't run these queries at all.
 | Benchmark (10,000 tasks)        | Time    |
 | ------------------------------- | ------- |
 | View, newest first              | 9 µs    |
+| View, manual order              | 17 µs   |
 | View, alphabetical              | 0.56 ms |
 | Planned view (by due date)      | 88 µs   |
 | One list, by importance         | 12 µs   |
@@ -129,7 +140,8 @@ To make a portable build by hand, copy `target/release/tickforge` (on Windows,
 ## Project layout
 
 ```
-assets/          app icon (PNG for the window, ICO for the Windows exe)
+assets/          app icon (PNG for the window, ICO for the Windows exe), Linux menu entry
+                 (tickforge.desktop) and its installer (install-linux.sh)
 benches/
   model.rs       Criterion benchmarks for view building, counts, and search
 build.rs         embeds the icon into the Windows executable

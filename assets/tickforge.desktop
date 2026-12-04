@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tickforge
+GenericName=To-Do List
+Comment=Local-first to-do lists with My Day, steps and due dates
+Exec=tickforge
+Icon=tickforge
+Terminal=false
+Categories=Office;ProjectManagement;
+Keywords=todo;tasks;checklist;reminders;
+StartupWMClass=tickforge

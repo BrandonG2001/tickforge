@@ -1,4 +1,5 @@
-//! Benchmarks for the model queries the UI runs whenever data, view, sort or search change.
+//! Benchmarks for the model queries the UI runs whenever data, view, sort or search change, and
+//! for device sync.
 //!
 //! Run with `cargo bench`. Budget: every query must finish in under 1 ms for 10,000 tasks,
 //! a small fraction of one 60 Hz frame (16.7 ms).
@@ -6,11 +7,12 @@
 // `black_box` hides values from the optimizer so it cannot skip the work being measured.
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use jiff::Timestamp;
 use jiff::civil::date;
 use tickforge::model::{
-    ListId, Reminder, SortOrder, TodoData, View, ViewCounts, ViewTasks, contains_ignore_case,
+    DeviceId, ListId, Reminder, SortOrder, TodoData, View, ViewCounts, ViewTasks,
+    contains_ignore_case,
 };
 
 /// Number of tasks in the benchmark data set (far more than a typical user has).
@@ -105,6 +107,83 @@ fn bench_model(criterion: &mut Criterion) {
     });
 }
 
+/// A copy with spare room in its task vector, as a running app's data has after its first
+/// growth. A plain clone is sized exactly, so the first added task would copy all of it.
+fn with_room(data: &TodoData) -> TodoData {
+    let mut copy = data.clone();
+    let inbox = copy.inbox();
+    let id = copy
+        .add_task(inbox, "grow", Timestamp::now())
+        .expect("inbox exists")
+        .id();
+    copy.remove_task(id).expect("just added");
+    copy
+}
+
+/// Benchmarks for device sync: what each save and each incoming file costs.
+fn bench_sync(criterion: &mut Criterion) {
+    let (mut data, _) = sample_data();
+    data.set_device(DeviceId::new(1));
+    let mut baseline = data.clone();
+    data.stamp_changes(&mut baseline, Timestamp::now());
+
+    // One edit since the last save, the common case. `iter_batched_ref` hands each run fresh
+    // copies, made outside the timed part.
+    let mut edited = data.clone();
+    edited.tasks_mut()[TASK_COUNT / 2]
+        .title
+        .push_str(" (edited)");
+    criterion.bench_function("sync/stamp_changes_one_edit", |bencher| {
+        bencher.iter_batched_ref(
+            || (edited.clone(), baseline.clone()),
+            |(data, baseline)| data.stamp_changes(black_box(baseline), Timestamp::now()),
+            BatchSize::LargeInput,
+        );
+    });
+    // A task added since the last save, which rebuilds the baseline.
+    let mut added = data.clone();
+    let inbox = added.inbox();
+    added
+        .add_task(inbox, "New task", Timestamp::now())
+        .expect("inbox exists");
+    criterion.bench_function("sync/stamp_changes_one_added", |bencher| {
+        bencher.iter_batched_ref(
+            || (added.clone(), with_room(&baseline)),
+            |(data, baseline)| data.stamp_changes(black_box(baseline), Timestamp::now()),
+            BatchSize::LargeInput,
+        );
+    });
+
+    // Another device's file with one task edited there.
+    let mut theirs = data.clone();
+    theirs.set_device(DeviceId::new(2));
+    let mut their_baseline = theirs.clone();
+    theirs.tasks_mut()[TASK_COUNT / 3].important ^= true;
+    theirs.stamp_changes(&mut their_baseline, Timestamp::now());
+    criterion.bench_function("sync/merge_one_change", |bencher| {
+        bencher.iter_batched_ref(
+            || data.clone(),
+            |data| data.merge(black_box(&theirs)),
+            BatchSize::LargeInput,
+        );
+    });
+    // Another device's file with one task added there.
+    let mut theirs = data.clone();
+    theirs.set_device(DeviceId::new(2));
+    let mut their_baseline = theirs.clone();
+    theirs
+        .add_task(inbox, "Their task", Timestamp::now())
+        .expect("inbox exists");
+    theirs.stamp_changes(&mut their_baseline, Timestamp::now());
+    criterion.bench_function("sync/merge_one_added", |bencher| {
+        bencher.iter_batched_ref(
+            || with_room(&data),
+            |data| data.merge(black_box(&theirs)),
+            BatchSize::LargeInput,
+        );
+    });
+}
+
 // These macros generate the `main` function that runs the benchmark group.
-criterion_group!(benches, bench_model);
+criterion_group!(benches, bench_model, bench_sync);
 criterion_main!(benches);

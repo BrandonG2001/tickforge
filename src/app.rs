@@ -12,8 +12,9 @@ mod sidebar;
 mod tasks;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Key, Modifiers, Ui, ViewportCommand};
@@ -23,7 +24,7 @@ use jiff::{Timestamp, Zoned};
 use crate::import::{ImportContext, import_ms_todo};
 use crate::model::{ListId, SortOrder, Task, TaskId, TodoData, View, ViewCounts, ViewTasks};
 use crate::notifier::{DesktopNotifier, Notifier};
-use crate::store::{FileStamp, SetAside, Store, StoreError};
+use crate::store::{self, FileStamp, Store, StoreError};
 use crate::theme::ThemeChoice;
 use crate::tray::{Tray, TrayCommand, TrayError};
 use crate::watcher::FileWatcher;
@@ -128,17 +129,21 @@ pub struct TodoApp {
     tray: Option<Tray>,
     /// Set by the tray's "Quit", so the next close request really closes.
     quitting: bool,
-    /// Reports changes to the data file by other programs; `None` if the OS refused.
+    /// Reports other devices' files changing; `None` if the OS refused.
     watcher: Option<FileWatcher>,
-    /// The data file as this app last loaded or saved it.
-    disk_stamp: Option<FileStamp>,
+    /// The data as of the last save or merge, to find the edits made since (see
+    /// [`TodoData::stamp_changes`]).
+    baseline: TodoData,
+    /// Each other device's file as it was when last merged, so unchanged files are skipped.
+    peer_stamps: HashMap<PathBuf, FileStamp>,
 }
 
 impl TodoApp {
-    /// Create the app, loading saved data from `store`.
+    /// Create the app, loading saved data from `store` and merging other devices' files.
     ///
     /// Load failures never lose data: a corrupt file is renamed aside and a fresh list is
-    /// started; if the file cannot even be read, saving is disabled for the session.
+    /// started (other devices' files then fill it back in); if the file cannot even be read,
+    /// saving is disabled for the session.
     ///
     /// # Arguments
     ///
@@ -149,9 +154,9 @@ impl TodoApp {
         ctx.set_zoom_factor(data.settings().zoom.clamp(MIN_ZOOM, MAX_ZOOM));
         let today = Zoned::now().date();
         let inbox = data.inbox();
-        let disk_stamp = store.stamp();
         let watcher = FileWatcher::new(store.path(), ctx);
         let mut app = Self {
+            baseline: data.clone(),
             data,
             store,
             saving_enabled,
@@ -176,74 +181,71 @@ impl TodoApp {
             tray: None,
             quitting: false,
             watcher: None,
-            disk_stamp,
+            peer_stamps: HashMap::new(),
         };
         match watcher {
             Ok(watcher) => app.watcher = Some(watcher),
             Err(error) => app.add_notice(&format!(
-                "Changes other programs make to your tasks file won't be picked up: {error}."
+                "Tasks synced in from other computers won't be picked up until a restart: \
+                 {error}."
             )),
         }
+        app.merge_peers();
         app
     }
 
-    /// React to another program changing the data file.
+    /// Merge in the other devices' files that changed since they were last read.
     ///
-    /// With no unsaved edits here, the file is reloaded. If both sides changed, this app's
-    /// version wins and the other is kept beside it as a conflict copy, so nothing is lost.
-    ///
-    /// # Arguments
-    ///
-    /// * `ctx` - egui context, to apply a reloaded zoom level
-    fn sync_with_disk(&mut self, ctx: &Context) {
-        let stamp = self.store.stamp();
-        // Our own save, a deletion, or a session that must not write: nothing to do.
-        if stamp.is_none() || stamp == self.disk_stamp || !self.saving_enabled {
+    /// Local edits are stamped first, so they compete with the other devices' edits field by
+    /// field. If anything came in, the result is saved, which is how it reaches devices that
+    /// have not seen it yet.
+    fn merge_peers(&mut self) {
+        if !self.saving_enabled {
             return;
         }
-        if self.dirty_since.is_some() {
-            match self.store.set_aside(SetAside::Conflict, Timestamp::now()) {
-                Ok(backup) => self.add_notice(&format!(
-                    "Another program changed your tasks while you had unsaved edits. Your \
-                     version was kept; theirs was saved as {}.",
-                    backup.display()
-                )),
-                Err(error) => self.add_notice(&error.to_string()),
-            }
-            self.save_now();
-            return;
-        }
-        match self.store.load() {
-            Ok(data) => {
-                self.data = data;
-                self.disk_stamp = stamp;
-                ctx.set_zoom_factor(self.data.settings().zoom.clamp(MIN_ZOOM, MAX_ZOOM));
-                if let View::List(id) = self.view
-                    && self.data.list_index(id).is_none()
-                {
-                    self.view = View::List(self.data.inbox());
+        let mut stamped = false;
+        let mut changed = false;
+        for path in self.store.peers() {
+            let Some(stamp) = FileStamp::of(&path).filter(|stamp| {
+                // `get` returns `Option<&FileStamp>`, so compare against a reference.
+                self.peer_stamps.get(&path) != Some(stamp)
+            }) else {
+                continue;
+            };
+            match store::load_file(&path) {
+                Ok(Some(peer)) => {
+                    if !stamped {
+                        self.data
+                            .stamp_changes(&mut self.baseline, Timestamp::now());
+                        stamped = true;
+                    }
+                    changed |= self.data.merge(&peer);
+                    // The baseline equals the data here, so the same merge keeps them equal.
+                    self.baseline.merge(&peer);
                 }
-                self.selected = self
-                    .selected
-                    .filter(|&id| self.data.task_index(id).is_some());
-                // Invalidate the caches without scheduling a save of what was just read.
-                self.revision += 1;
-                self.add_notice("Reloaded your tasks after another program changed them.");
+                // Deleted since it was listed.
+                Ok(None) => {}
+                // Probably caught mid-write (or locked) by the sync tool: its final write
+                // raises another change event, which tries again.
+                Err(StoreError::Parse { .. } | StoreError::Read { .. }) => continue,
+                Err(error) => self.add_notice(&format!(
+                    "{error}. Tasks from that computer are left out until this one is updated."
+                )),
             }
-            // Probably caught mid-write (or locked) by a sync tool: its final write raises
-            // another change event, which tries again.
-            Err(StoreError::Parse { .. } | StoreError::Read { .. }) => {}
-            Err(error @ StoreError::UnsupportedVersion { .. }) => {
-                self.saving_enabled = false;
-                self.add_notice(&format!("{error}. Changes will not be saved this session."));
-            }
-            Err(
-                error @ (StoreError::NoDataDir
-                | StoreError::ExeLocation(_)
-                | StoreError::Write { .. }
-                | StoreError::Serialize(_)),
-            ) => self.add_notice(&error.to_string()),
+            self.peer_stamps.insert(path, stamp);
         }
+        if !changed {
+            return;
+        }
+        if let View::List(id) = self.view
+            && self.data.list_index(id).is_none()
+        {
+            self.view = View::List(self.data.inbox());
+        }
+        self.selected = self
+            .selected
+            .filter(|&id| self.data.task_index(id).is_some());
+        self.mark_changed();
     }
 
     /// Attach the tray icon, or explain in the banner why there is none.
@@ -393,9 +395,10 @@ impl TodoApp {
         if !self.saving_enabled {
             return;
         }
-        match self.store.save(&self.data) {
-            Ok(()) => self.disk_stamp = self.store.stamp(),
-            Err(error) => self.notice = Some(format!("Could not save your tasks: {error}")),
+        self.data
+            .stamp_changes(&mut self.baseline, Timestamp::now());
+        if let Err(error) = self.store.save(&self.data) {
+            self.notice = Some(format!("Could not save your tasks: {error}"));
         }
     }
 
@@ -651,7 +654,7 @@ impl eframe::App for TodoApp {
         self.handle_tray_commands(ctx);
         self.close_to_tray(ctx);
         if self.watcher.as_ref().is_some_and(FileWatcher::take_changed) {
-            self.sync_with_disk(ctx);
+            self.merge_peers();
         }
         self.fire_reminders(ctx);
         let Some(since) = self.dirty_since else {
@@ -713,33 +716,33 @@ impl eframe::App for TodoApp {
 ///
 /// The data, whether saving is safe, and an optional notice to display.
 fn load_or_recover(store: &Store) -> (TodoData, bool, Option<String>) {
-    match store.load() {
+    let (mut data, saving_enabled, notice) = match store.load() {
         Ok(data) => (data, true, None),
-        Err(error @ StoreError::Parse { .. }) => {
-            match store.set_aside(SetAside::Corrupt, Timestamp::now()) {
-                Ok(backup) => (
-                    TodoData::default(),
-                    true,
-                    Some(format!(
-                        "{error}. It was moved to {} and a new list was started.",
-                        backup.display()
-                    )),
-                ),
-                Err(backup_error) => (
-                    TodoData::default(),
+        Err(error) => {
+            let (saving_enabled, notice) = match &error {
+                StoreError::Parse { path, .. } => match store::set_aside(path, Timestamp::now()) {
+                    Ok(backup) => (
+                        true,
+                        format!(
+                            "{error}. It was moved to {} and a new list was started.",
+                            backup.display()
+                        ),
+                    ),
+                    Err(backup_error) => (
+                        false,
+                        format!("{error}. {backup_error}. Changes will not be saved."),
+                    ),
+                },
+                _ => (
                     false,
-                    Some(format!(
-                        "{error}. {backup_error}. Changes will not be saved."
-                    )),
+                    format!("{error}. Changes will not be saved this session."),
                 ),
-            }
+            };
+            (TodoData::default(), saving_enabled, Some(notice))
         }
-        Err(error) => (
-            TodoData::default(),
-            false,
-            Some(format!("{error}. Changes will not be saved this session.")),
-        ),
-    }
+    };
+    data.set_device(store.device());
+    (data, saving_enabled, notice)
 }
 
 #[cfg(test)]
@@ -753,12 +756,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::model::{Recurrence, Reminder};
+    use crate::model::{DeviceId, Recurrence, Reminder};
 
     const ADD_TASK_HINT: &str = "+ Add a task (Ctrl+N)";
 
     fn store_in(dir: &tempfile::TempDir) -> Store {
-        Store::new(dir.path().join("todo.json"))
+        Store::new(dir.path(), DeviceId::new(1))
     }
 
     /// Run the real app headlessly (no window or GPU), backed by a throwaway data file.
@@ -958,78 +961,110 @@ mod tests {
         );
     }
 
-    /// Save the app's data now, then write `data` over the file as another program would.
-    fn external_write(harness: &mut Harness<'_, TodoApp>, data: &TodoData) {
-        harness.state_mut().save_now();
-        let store = harness.state().store.clone();
-        // Make sure the size differs too, in case the clock is coarse.
-        let mut json = serde_json::to_vec_pretty(data).expect("serialize");
-        json.extend_from_slice(b"\n\n");
-        fs::write(store.path(), json).expect("write as another program");
+    /// Save `titles` as tasks in the file of another device, `device`, in the app's folder.
+    fn write_peer(dir: &tempfile::TempDir, device: u64, titles: &[&str]) {
+        let mut data = TodoData::default();
+        data.set_device(DeviceId::new(device));
+        let mut baseline = data.clone();
+        let inbox = data.inbox();
+        for title in titles {
+            data.add_task(inbox, title, Timestamp::now())
+                .expect("inbox exists");
+        }
+        data.stamp_changes(&mut baseline, Timestamp::now());
+        Store::new(dir.path(), DeviceId::new(device))
+            .save(&data)
+            .expect("save peer file");
     }
 
-    #[test]
-    fn external_change_is_reloaded_when_nothing_is_unsaved() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut harness = app_harness(&dir);
-        harness.run();
-        let mut theirs = TodoData::default();
-        let inbox = theirs.inbox();
-        theirs
-            .add_task(inbox, "From my phone", Timestamp::UNIX_EPOCH)
-            .expect("inbox exists");
-        external_write(&mut harness, &theirs);
-
-        let ctx = harness.ctx.clone();
-        harness.state_mut().sync_with_disk(&ctx);
-        harness.run();
-
-        let app = harness.state();
-        assert_eq!(app.data.tasks()[0].title, "From my phone");
-        assert!(app.dirty_since.is_none(), "a reload is not re-saved");
-        assert_eq!(shown_titles(&harness), ["From my phone"]);
-    }
-
-    #[test]
-    fn external_change_during_unsaved_edits_keeps_both() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut harness = app_harness(&dir);
-        // Drive the check by hand: the real watcher would race the typing below.
+    /// An app whose merges are driven by hand: the real watcher would race the test.
+    fn app_without_watcher(dir: &tempfile::TempDir) -> Harness<'static, TodoApp> {
+        let mut harness = app_harness(dir);
         harness.state_mut().watcher = None;
         harness.run();
-        external_write(&mut harness, &TodoData::default());
-        add_task_via_ui(&mut harness, "Typed here");
-        assert!(harness.state().dirty_since.is_some());
-
-        let ctx = harness.ctx.clone();
-        harness.state_mut().sync_with_disk(&ctx);
-
-        let app = harness.state();
-        assert_eq!(app.data.tasks()[0].title, "Typed here");
-        let saved = app.store.load().expect("ours saved");
-        assert_eq!(saved.tasks()[0].title, "Typed here");
-        let conflict_copies = fs::read_dir(dir.path())
-            .expect("list dir")
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains("conflict"))
-            .count();
-        assert_eq!(conflict_copies, 1);
+        harness
     }
 
     #[test]
-    fn own_save_is_not_mistaken_for_an_external_change() {
+    fn tasks_from_another_device_are_merged_in_and_saved() {
         let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_without_watcher(&dir);
+        write_peer(&dir, 2, &["From my phone"]);
+
+        harness.state_mut().merge_peers();
+        harness.run();
+
+        assert_eq!(shown_titles(&harness), ["From my phone"]);
+        let app = harness.state();
+        assert!(
+            app.dirty_since.is_some(),
+            "merged tasks are saved for other devices"
+        );
+    }
+
+    #[test]
+    fn peer_files_present_at_start_are_merged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_peer(&dir, 2, &["Waiting already"]);
+
         let mut harness = app_harness(&dir);
         harness.run();
-        add_task_via_ui(&mut harness, "Mine");
+
+        assert_eq!(shown_titles(&harness), ["Waiting already"]);
+    }
+
+    #[test]
+    fn unsaved_edit_and_another_devices_edit_both_survive() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_without_watcher(&dir);
+        add_task_via_ui(&mut harness, "Typed here");
+        assert!(harness.state().dirty_since.is_some());
+        write_peer(&dir, 2, &["From my phone"]);
+
+        harness.state_mut().merge_peers();
+        harness.state_mut().save_now();
+
+        let saved = harness.state().store.load().expect("ours saved");
+        let mut titles: Vec<&str> = saved.tasks().iter().map(|t| t.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["From my phone", "Typed here"]);
+    }
+
+    #[test]
+    fn unchanged_files_are_not_merged_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_without_watcher(&dir);
+        write_peer(&dir, 2, &["Once"]);
+        harness.state_mut().merge_peers();
         harness.state_mut().save_now();
         let before = harness.state().revision;
 
-        let ctx = harness.ctx.clone();
-        harness.state_mut().sync_with_disk(&ctx);
+        harness.state_mut().merge_peers();
 
         assert_eq!(harness.state().revision, before);
+        assert!(harness.state().dirty_since.is_none());
         assert!(harness.state().notice.is_none());
+    }
+
+    #[test]
+    fn file_from_a_newer_release_is_reported_and_left_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut harness = app_without_watcher(&dir);
+        fs::write(
+            dir.path().join("todo.00000000000000ff.json"),
+            br#"{"format_version": 999}"#,
+        )
+        .expect("write peer");
+
+        harness.state_mut().merge_peers();
+
+        let app = harness.state();
+        assert!(app.data.tasks().is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|text| text.contains("left out until this one is updated"))
+        );
     }
 
     #[test]
@@ -1359,7 +1394,9 @@ mod tests {
 
         let (data, saving, notice) = load_or_recover(&store_in(&dir));
 
-        assert_eq!(data, TodoData::default());
+        let mut expected = TodoData::default();
+        expected.set_device(DeviceId::new(1));
+        assert_eq!(data, expected);
         assert!(saving);
         assert!(notice.is_none());
     }
@@ -1396,8 +1433,9 @@ mod tests {
     #[test]
     fn unreadable_path_disables_saving() {
         let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(dir.path(), DeviceId::new(1));
         // A directory where the file should be cannot be read as a file.
-        let store = Store::new(dir.path());
+        fs::create_dir(store.path()).expect("make a directory in its place");
 
         let (_, saving, notice) = load_or_recover(&store);
 

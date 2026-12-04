@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Sync between computers through any shared folder (Syncthing, Dropbox, OneDrive), with no
+  server. Each computer writes only its own file, `todo.<device id>.json`, and merges the
+  others' as soon as the sync tool brings them in. Merging is per field: edits to different
+  parts of one task on two computers both survive, the later edit wins only when the same field
+  changed on both, and deletions (and undoing them) carry over. Clocks don't need to agree.
+
+### Changed
+
+- Data format 4. Task and list ids are now unique across computers, every field records when it
+  last changed, and deleted items are remembered so other computers delete them too. On first
+  start, `todo.json` is read into this computer's new file and then left alone. Separate
+  `todo.json` files from different computers can be brought together this way without
+  overwriting each other. Releases before this one refuse format 4 files.
+- Theme, zoom and the smart lists' sort orders stay per computer; your own lists' sort orders
+  are shared.
+
+### Removed
+
+- Conflict copies (`todo.conflict-<n>.json`). Merging replaces them.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

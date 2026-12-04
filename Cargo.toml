@@ -12,13 +12,15 @@ repository = "https://github.com/BrandonG2001/tickforge"
 anyhow = "1.0.105"
 # Per-user data directory lookup (%APPDATA% on Windows, XDG dirs on Linux).
 directories = "6.0.0"
+# Random device id, made once per installation, that names its file in a synced folder.
+getrandom = "0.4.3"
 # Native window + egui immediate-mode GUI.
 eframe = "0.37.0"
 # Calendar date picker widget.
 egui_extras = { version = "0.37.0", features = ["datepicker"] }
 # Dates, timestamps, and time zones.
 jiff = { version = "0.2.35", features = ["serde"] }
-# Watches the data file so changes from other programs (sync tools) are reloaded.
+# Watches the data folder so files synced in from other devices are merged straight away.
 notify = "9.0.0"
 # Desktop notifications for reminders (D-Bus on Linux, toast notifications on Windows).
 notify-rust = "4.19.0"

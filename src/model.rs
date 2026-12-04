@@ -14,12 +14,20 @@ use thiserror::Error;
 
 use crate::theme::ThemeChoice;
 
+// A child module in `src/model/sync.rs`. Child modules can see their parent's private fields,
+// which the merge needs, while code outside `model` still cannot.
+mod sync;
+
+pub use sync::{DeviceId, ParseDeviceIdError};
+use sync::{ListStamps, TaskStamps, Tombstone};
+
 /// Current on-disk format version, stored so future releases can migrate old files.
 ///
 /// * 1 - first release
 /// * 2 - manual task order (`Task::position`) and a sort order per list and smart view
 /// * 3 - repeating tasks (`Task::recurrence`) and reminders (`Task::reminder`)
-pub const FORMAT_VERSION: u32 = 3;
+/// * 4 - device sync: ids unique across devices, a stamp per field, and deletion records
+pub const FORMAT_VERSION: u32 = 4;
 
 /// Name given to the built-in list that cannot be deleted.
 const INBOX_NAME: &str = "Tasks";
@@ -253,6 +261,9 @@ pub struct Task {
     /// Checklist of steps.
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// When each field last changed, for merging with other devices.
+    #[serde(default)]
+    stamps: TaskStamps,
 }
 
 impl Task {
@@ -352,6 +363,9 @@ pub struct TaskList {
     /// How this list's tasks are ordered (read and changed through [`TodoData::sort_for`]).
     #[serde(default)]
     sort: SortOrder,
+    /// When each field last changed, for merging with other devices.
+    #[serde(default)]
+    stamps: ListStamps,
 }
 
 impl TaskList {
@@ -683,33 +697,47 @@ impl ViewCounts {
 
 /// All persisted application data.
 ///
-/// Tasks and lists are kept sorted by id. Ids are only ever handed out in increasing order and
-/// new items are appended, so lookups can use binary search (O(log n)) with no extra index.
+/// Tasks and lists are kept sorted by id, so lookups can use binary search (O(log n)) with no
+/// extra index. A new id is above every existing one, so new items are simply appended; items
+/// merged in from other devices are slotted into place.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoData {
     format_version: u32,
-    next_id: u64,
     inbox: ListId,
     lists: Vec<TaskList>,
     tasks: Vec<Task>,
+    /// Deleted lists and tasks, sorted by id, so other devices delete them too.
+    #[serde(default)]
+    deleted_lists: Vec<Tombstone<ListId>>,
+    #[serde(default)]
+    deleted_tasks: Vec<Tombstone<TaskId>>,
     #[serde(default)]
     settings: Settings,
+    /// The device this copy lives on (see [`Self::set_device`]); not saved, because the file
+    /// may be read on other devices.
+    #[serde(skip)]
+    device: DeviceId,
 }
+
+/// The inbox's id. Every device starts with it, so their inboxes merge into one list.
+const INBOX_ID: ListId = ListId(1);
 
 impl Default for TodoData {
     fn default() -> Self {
-        let inbox = ListId(1);
         Self {
             format_version: FORMAT_VERSION,
-            next_id: 2,
-            inbox,
+            inbox: INBOX_ID,
             lists: vec![TaskList {
-                id: inbox,
+                id: INBOX_ID,
                 name: INBOX_NAME.to_owned(),
                 sort: SortOrder::default(),
+                stamps: ListStamps::default(),
             }],
             tasks: Vec::new(),
+            deleted_lists: Vec::new(),
+            deleted_tasks: Vec::new(),
             settings: Settings::default(),
+            device: DeviceId::default(),
         }
     }
 }
@@ -804,11 +832,12 @@ impl TodoData {
     ///
     /// The id of the new list
     pub fn add_list(&mut self, name: &str) -> ListId {
-        let id = ListId(self.allocate_id());
+        let id = ListId(self.new_id());
         self.lists.push(TaskList {
             id,
             name: name.to_owned(),
             sort: SortOrder::default(),
+            stamps: ListStamps::default(),
         });
         id
     }
@@ -994,14 +1023,15 @@ impl TodoData {
         if self.list_index(list_id).is_none() {
             return Err(ModelError::ListNotFound(list_id));
         }
-        let id = TaskId(self.allocate_id());
+        let id = TaskId(self.new_id());
         self.tasks.push(Task {
             id,
             list_id,
             created_at: now,
             completed_at: None,
-            // Ids only grow and positions are only ever swapped between tasks, so a new id is
-            // above every position in use: the new task goes on top of the manual order.
+            // New ids carry the current time and positions are only ever swapped between
+            // tasks, so a new id is above every position in use: the new task goes on top of
+            // the manual order.
             position: id.0,
             title: title.to_owned(),
             notes: String::new(),
@@ -1011,6 +1041,7 @@ impl TodoData {
             recurrence: None,
             reminder: None,
             steps: Vec::new(),
+            stamps: TaskStamps::default(),
         });
         // `push` cannot leave the vector empty, so `last_mut` always succeeds.
         Ok(self
@@ -1271,25 +1302,20 @@ impl TodoData {
         }
     }
 
-    /// Repair data loaded from disk: upgrade older formats, restore sorting, make sure the
-    /// inbox exists, move orphaned tasks into it, and ensure future ids cannot collide with
-    /// existing ones.
+    /// Repair data loaded from disk: restore sorting, upgrade older formats, make sure the
+    /// inbox exists, and move orphaned tasks into it.
     pub(crate) fn normalize(&mut self) {
-        self.migrate();
         self.lists.sort_unstable_by_key(TaskList::id);
         self.lists.dedup_by_key(|list| list.id);
         self.tasks.sort_unstable_by_key(Task::id);
         self.tasks.dedup_by_key(|task| task.id);
+        self.sort_tombstones();
+        self.migrate();
+        self.repair();
+    }
 
-        let max_id = self
-            .lists
-            .iter()
-            .map(|list| list.id.0)
-            .chain(self.tasks.iter().map(|task| task.id.0))
-            .max()
-            .unwrap_or(0);
-        self.next_id = self.next_id.max(max_id + 1);
-
+    /// Make sure the inbox exists and every task's list does.
+    fn repair(&mut self) {
         if self.list_index(self.inbox).is_none() {
             self.inbox = self.add_list(INBOX_NAME);
         }
@@ -1323,14 +1349,12 @@ impl TodoData {
         }
         // Format 3 only added the optional `recurrence` and `reminder` fields, so 2 -> 3
         // converts nothing; the bump just stops older releases from re-saving and dropping them.
+        if self.format_version < 4 {
+            // Counting ids would clash between devices. Stamps start unset (see `set_device`).
+            self.assign_sync_ids();
+        }
         self.settings.legacy_sort = None;
         self.format_version = FORMAT_VERSION;
-    }
-
-    fn allocate_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
     }
 }
 
@@ -1951,7 +1975,7 @@ mod tests {
 
     #[test]
     fn format_1_file_is_migrated() {
-        let (data, work) = sample();
+        let (data, _) = sample();
         let mut json = serde_json::to_value(&data).expect("serialize");
         json["format_version"] = 1.into();
         json["settings"]["sort"] = "Alphabetical".into();
@@ -1970,15 +1994,28 @@ mod tests {
         migrated.normalize();
 
         assert_eq!(migrated.format_version(), FORMAT_VERSION);
+        assert_eq!(
+            manual_rows(&migrated, View::All).0,
+            ["cherry", "Apple", "banana"],
+            "manual order starts out newest first"
+        );
+        // Format 4 gave the list a new id.
+        let work = migrated
+            .lists()
+            .iter()
+            .find(|list| list.name == "Work")
+            .expect("list kept")
+            .id();
+        assert_eq!(migrated.sort_for(View::List(work)), SortOrder::Alphabetical);
+        assert_eq!(migrated.sort_for(View::All), SortOrder::Alphabetical);
+        assert_eq!(migrated.sort_for(View::Planned), SortOrder::DueDate);
         assert!(
             migrated
                 .tasks()
                 .iter()
-                .all(|task| task.position() == task.id().0)
+                .all(|task| migrated.list_index(task.list_id()).is_some()),
+            "tasks follow their list to its new id"
         );
-        assert_eq!(migrated.sort_for(View::List(work)), SortOrder::Alphabetical);
-        assert_eq!(migrated.sort_for(View::All), SortOrder::Alphabetical);
-        assert_eq!(migrated.sort_for(View::Planned), SortOrder::DueDate);
         let saved = serde_json::to_value(&migrated).expect("serialize");
         assert!(
             saved["settings"].get("sort").is_none(),
@@ -2003,10 +2040,9 @@ mod tests {
     }
 
     #[test]
-    fn normalize_repairs_orphans_and_ids() {
+    fn normalize_repairs_orphans() {
         let (mut data, work) = sample();
         data.lists.retain(|list| list.id != work);
-        data.next_id = 0;
 
         data.normalize();
 
@@ -2015,8 +2051,6 @@ mod tests {
                 .iter()
                 .all(|task| task.list_id() == data.inbox())
         );
-        let new_list = data.add_list("New");
-        assert!(data.tasks().iter().all(|task| task.id().0 != new_list.0));
     }
 
     #[test]

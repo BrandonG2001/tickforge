@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Added
 
 - Undo for deleting a task: an "Undo" bar appears for 8 seconds after a delete, and Ctrl+Z
